@@ -1,0 +1,198 @@
+#!/usr/bin/env python3
+"""Exercise signal analysis, the graph API, and SQLite schema migration."""
+from __future__ import annotations
+
+import argparse
+from collections import Counter
+from contextlib import closing
+from pathlib import Path
+import sqlite3
+import tempfile
+
+from test_startup_query import check_source, equal, expect_startup_failure, get, require, service, snapshot
+
+
+FIXTURES = Path(__file__).resolve().parent / "fixtures"
+MODULE_URL = "/api/modules/signals"
+INSTANCE_LAYOUT = {"x": 17, "y": 29}
+NET_LAYOUT = {"points": [[1, 2], [3, 4]]}
+
+
+# Domain expectations use signal names and edges instead of generated identifiers.
+ASYNC = ("clk", "posedge", "rst_n", "negedge")
+SYNC = ("clk", "posedge", None, None)
+NEGEDGE = ("clk", "negedge", None, None)
+ACTIVE_HIGH = ("fast_clk", "posedge", "clear", "posedge")
+BLOCKS = {
+    11: (11, "assign", None, ("b", "c"), "a"),
+    13: (18, "always", ASYNC, ("b",), "q_async"),
+    20: (23, "always_ff", ASYNC, ("c",), "q_ff"),
+    25: (28, "always", SYNC, ("sync_reset", "b", "c"), "q_sync"),
+    30: (31, "always", NEGEDGE, ("c",), "q_neg"),
+    33: (36, "always", ACTIVE_HIGH, ("c",), "q_fast"),
+    38: (38, "always", None, ("b", "c"), "q_comb"),
+}
+
+
+def objects(rows, context):
+    require(type(rows) is list, f"{context} must be an array")
+    for row in rows:
+        require(type(row) is dict, f"{context} item must be an object: {row!r}")
+    return rows
+
+
+def nonempty_string(value, context):
+    require(type(value) is str and bool(value), f"{context} must be a nonempty string")
+    return value
+
+
+def by_name(rows, context):
+    result = {}
+    for row in objects(rows, context):
+        name = nonempty_string(row["name"], f"{context}.name")
+        require(name not in result, f"duplicate {context} name {name!r}")
+        result[name] = row
+    return result
+
+
+def check_domains(graph, nets):
+    domains = {}
+    for row in objects(graph["domains"], "domains"):
+        identifier = nonempty_string(row["id"], "domain.id")
+        require(identifier not in domains, f"duplicate domain id {identifier!r}")
+        clock = nonempty_string(row["clock"], "domain.clock")
+        require(clock in nets, f"domain clock {clock!r} has no net")
+        edge = nonempty_string(row["edge"], "domain.edge")
+        require(edge in ("posedge", "negedge"), f"unknown clock edge {edge!r}")
+        reset, reset_edge = row["reset"], row["reset_edge"]
+        if reset is None:
+            require(reset_edge is None, "clock-only domain must have null reset_edge")
+        else:
+            nonempty_string(reset, "domain.reset")
+            require(reset in nets, f"domain reset {reset!r} has no net")
+            nonempty_string(reset_edge, "domain.reset_edge")
+            require(reset_edge in ("posedge", "negedge"), f"unknown reset edge {reset_edge!r}")
+        domains[identifier] = (clock, edge, reset, reset_edge)
+    equal(Counter(domains.values()), Counter((ASYNC, SYNC, NEGEDGE, ACTIVE_HIGH)),
+          "distinct domain signatures and shared asynchronous reset")
+    return domains
+
+
+def check_blocks(graph, db, source, nets, domains, offset):
+    seen = set()
+    for block in by_name(graph["blocks"], "blocks").values():
+        location = block["source"]
+        require(type(location) is dict, "block.source must be an object")
+        require(type(location["start_line"]) is int, "block start line must be an integer")
+        start = location["start_line"] - offset
+        require(start in BLOCKS and start not in seen, f"unexpected or duplicate block at line {start}")
+        seen.add(start)
+        end, kind, expected_domain, reads, writes = BLOCKS[start]
+        equal(block["kind"], kind, f"kind at line {start}")
+        check_source(location, db, source, start + offset, end + offset, f"block at line {start}")
+        domain_id = block["domain_id"]
+        if expected_domain is None:
+            require(domain_id is None, f"combinational block at line {start} must have a null domain")
+        else:
+            nonempty_string(domain_id, f"domain id at line {start}")
+            require(domain_id in domains, f"block at line {start} references an unknown domain")
+            equal(domains[domain_id], expected_domain, f"domain at line {start}")
+        accesses = []
+        for row in objects(block["accesses"], f"accesses at line {start}"):
+            net = nonempty_string(row["net"], "access.net")
+            require(net in nets, f"accessed net {net!r} has no graph net")
+            role = nonempty_string(row["role"], "access.role")
+            accesses.append((net, role))
+        expected = [(net, "read") for net in reads] + [(writes, "write")]
+        equal(Counter(accesses), Counter(expected), f"read/write accesses at line {start}")
+    equal(seen, set(BLOCKS), "functional block source lines")
+
+
+def check_graph(port, db, source, offset=0, migrated=False):
+    graph = get(port, MODULE_URL)
+    equal(graph["name"], "signals", "signals module name")
+    check_source(graph["source"], db, source, 4 + offset, 39 + offset, "signals module")
+    equal(get(port, MODULE_URL + "/source"), graph["source"], "module source query")
+    leaf = get(port, "/api/modules/sink")
+    equal(leaf["blocks"], [], "sink blocks")
+    equal(leaf["domains"], [], "sink domains")
+    instances = by_name(graph["instances"], "instances")
+    equal(set(instances), {"u_sink"}, "instance names")
+    instance = instances["u_sink"]
+    equal(instance["target"], "sink", "sink target module")
+    check_source(instance["source"], db, source, 9 + offset, 9 + offset, "sink instance")
+    equal(get(port, MODULE_URL + "/instances/u_sink/source"), instance["source"], "instance source query")
+    equal(instance["layout"], INSTANCE_LAYOUT if migrated else None, "instance layout")
+    nets = by_name(graph["nets"], "nets")
+    net = nets["a"]
+    equal(net["data_type"], "wire", "output net type")
+    equal(net["layout"], NET_LAYOUT if migrated else None, "net layout")
+    endpoints = objects(net["endpoints"], "a endpoints")
+    equal([(row["instance"], row["port"], row["role"]) for row in endpoints],
+          [("u_sink", "d", "consumer")], "a instance endpoint")
+    check_blocks(graph, db, source, nets, check_domains(graph, nets), offset)
+
+
+def expect_version(db, version):
+    with closing(sqlite3.connect(db.as_uri() + "?mode=ro", uri=True)) as conn:
+        equal(conn.execute("PRAGMA user_version").fetchone(), (version,), "SQLite schema version")
+        equal(conn.execute("PRAGMA foreign_key_check").fetchall(), [], "SQLite foreign keys")
+
+
+def test_signals(executable):
+    with tempfile.TemporaryDirectory(prefix="live-schematic-signals-") as directory:
+        cwd = Path(directory).resolve()
+        source = cwd / "signals.sv"
+        fixture = (FIXTURES / "signal_flow.sv").read_text(encoding="utf-8")
+        source.write_text(fixture, encoding="utf-8")
+        manifest = cwd / "signals.f"
+        manifest.write_text("signals.sv\n", encoding="utf-8")
+        fresh = cwd / "fresh.db"
+        with service(executable, cwd, manifest, fresh) as port:
+            check_graph(port, fresh, source)
+            expect_version(fresh, 2)
+
+        legacy = cwd / "legacy.db"
+        with closing(sqlite3.connect(legacy)) as conn, conn:
+            conn.executescript((FIXTURES / "signal_schema_v1.sql").read_text(encoding="utf-8"))
+            conn.execute("""
+                CREATE TRIGGER fail_migration_import BEFORE INSERT ON modules
+                BEGIN
+                    SELECT RAISE(ABORT, 'fixture migration write failure');
+                END
+            """)
+        expect_version(legacy, 1)
+        original = snapshot(legacy)
+        expect_startup_failure(executable, cwd, manifest, legacy, "v1 import failure",
+                               diagnostic="fixture migration write failure")
+        equal(snapshot(legacy), original, "failed import rolls back v1 schema and layout")
+        expect_version(legacy, 1)
+        with closing(sqlite3.connect(legacy)) as conn, conn:
+            conn.execute("DROP TRIGGER fail_migration_import")
+        with service(executable, cwd, manifest, legacy) as port:
+            check_graph(port, legacy, source, migrated=True)
+            expect_version(legacy, 2)
+
+        shifted = "// Shift source ranges before reopening the migrated database.\n" + fixture
+        source.write_text(shifted, encoding="utf-8")
+        with service(executable, cwd, manifest, legacy) as port:
+            check_graph(port, legacy, source, offset=1, migrated=True)
+            expect_version(legacy, 2)
+        baseline = snapshot(legacy)
+        invalid = shifted.replace("assign a = b & c;", "initial a = b;", 1)
+        require(invalid != shifted, "unsupported syntax fixture must replace the original assign")
+        source.write_text(invalid, encoding="utf-8")
+        expect_startup_failure(executable, cwd, manifest, legacy, "unsupported initial block",
+                               diagnostic=f"{source}:12:")
+        equal(snapshot(legacy), baseline, "unsupported syntax preserves the last committed graph")
+
+
+def main():
+    parser = argparse.ArgumentParser()
+    parser.add_argument("--executable", required=True, type=Path)
+    test_signals(parser.parse_args().executable.resolve())
+    print("backend signal and schema migration tests passed")
+
+
+if __name__ == "__main__":
+    main()

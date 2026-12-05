@@ -1,0 +1,32 @@
+find_package(Python3 COMPONENTS Interpreter REQUIRED)
+
+add_test(
+    NAME backend_input_contract
+    COMMAND ${Python3_EXECUTABLE} ${CMAKE_CURRENT_SOURCE_DIR}/test_inputs.py
+            --executable $<TARGET_FILE:live-schematic-inputs>)
+set_tests_properties(backend_input_contract PROPERTIES TIMEOUT 30)
+
+if(CORALNPU_ROOT)
+    if(NOT IS_DIRECTORY "${CORALNPU_ROOT}")
+        message(FATAL_ERROR "CORALNPU_ROOT is not a directory: ${CORALNPU_ROOT}")
+    endif()
+    add_test(
+        NAME backend_coralnpu_manifest
+        COMMAND ${Python3_EXECUTABLE} ${CMAKE_CURRENT_SOURCE_DIR}/test_inputs.py
+                --executable $<TARGET_FILE:live-schematic-inputs>
+                --coral-root ${CORALNPU_ROOT})
+    set_tests_properties(backend_coralnpu_manifest PROPERTIES TIMEOUT 30)
+endif()
+
+if(TARGET live-schematic-backend)
+    add_test(
+        NAME backend_startup_query
+        COMMAND ${Python3_EXECUTABLE} ${CMAKE_CURRENT_SOURCE_DIR}/test_startup_query.py
+                --executable $<TARGET_FILE:live-schematic-backend>)
+    set_tests_properties(backend_startup_query PROPERTIES TIMEOUT 120)
+    add_test(
+        NAME backend_signal_analysis
+        COMMAND ${Python3_EXECUTABLE} ${CMAKE_CURRENT_SOURCE_DIR}/test_signal_analysis.py
+                --executable $<TARGET_FILE:live-schematic-backend>)
+    set_tests_properties(backend_signal_analysis PROPERTIES TIMEOUT 120)
+endif()
