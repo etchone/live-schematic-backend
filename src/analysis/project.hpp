@@ -12,7 +12,10 @@ struct SourceRange {
 };
 
 struct Port { std::string name, direction; };
-struct Net { std::string name, data_type; };
+struct Net {
+    std::string name, data_type;
+    int bit_width = 0;  // Zero denotes an unknown bit width.
+};
 struct Instance { std::string name, target; SourceRange source; };
 struct Endpoint { std::string net, instance, port, role; };
 
@@ -46,9 +49,8 @@ struct SourceSnapshot {
 
 SourceSnapshot read_source_snapshot(const std::filesystem::path& file);
 
-// Supports ANSI ports, wire/reg/logic, simple instances and simple signal blocks.
-// Source ranges are inclusive and one-based. When allow_missing_modules is true,
-// an instance with a missing target definition has no bound endpoints.
+// Analyzes the supplied source snapshots. Source ranges are inclusive and one-based.
+// When allow_missing_modules is true, an unresolved instance has no bound endpoints.
 std::vector<Module> analyze(const std::vector<SourceSnapshot>& sources,
                             bool allow_missing_modules = false);
 std::vector<Module> analyze(const std::vector<std::filesystem::path>& sources);

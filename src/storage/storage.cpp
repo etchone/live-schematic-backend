@@ -65,6 +65,9 @@ public:
     }
 
     Id number(int column) const { return sqlite3_column_int64(stmt_, column); }
+    json nullable_number(int column) const {
+        return sqlite3_column_type(stmt_, column) == SQLITE_NULL ? json(nullptr) : json(number(column));
+    }
     std::string text(int column) const {
         const auto* data = sqlite3_column_text(stmt_, column);
         if (!data) return {};
@@ -149,6 +152,12 @@ CREATE INDEX block_accesses_net ON block_accesses(net_id);
 PRAGMA user_version = 2;
 )sql";
 
+constexpr auto schema_v3 = R"sql(
+ALTER TABLE nets ADD COLUMN bit_width INTEGER
+    CHECK (bit_width IS NULL OR (typeof(bit_width) = 'integer' AND bit_width > 0));
+PRAGMA user_version = 3;
+)sql";
+
 std::string utf8(const std::filesystem::path& path) {
     const auto value = path.u8string();
     return {reinterpret_cast<const char*>(value.data()), value.size()};
@@ -228,9 +237,12 @@ void Storage::publish(const std::vector<SourceSnapshot>& sources, const std::vec
         if (!version_row.next()) throw std::runtime_error("SQLite schema version unavailable");
         version = version_row.number(0);
     }
+    if (version < 0 || version > 3) {
+        throw std::runtime_error("unsupported SQLite schema version: " + std::to_string(version));
+    }
     if (version == 0) sql(db, schema);
-    if (version == 0 || version == 1) sql(db, schema_v2);
-    else if (version != 2) throw std::runtime_error("unsupported SQLite schema version: " + std::to_string(version));
+    if (version < 2) sql(db, schema_v2);
+    if (version < 3) sql(db, schema_v3);
 
     // Module and local object names are the layout identity across startup imports.
     sql(db, R"sql(
@@ -252,8 +264,8 @@ VALUES(?1,?2,?3,NULLIF(?4,''),(SELECT id FROM modules WHERE name = ?4),?5,?6,?7,
        (SELECT layout_json FROM instance_layout WHERE module = ?8 AND name = ?2))
 )sql");
     Statement insert_net(db, R"sql(
-INSERT INTO nets(module_id,name,data_type,layout_json)
-VALUES(?1,?2,?3,(SELECT layout_json FROM net_layout WHERE module = ?4 AND name = ?2))
+INSERT INTO nets(module_id,name,data_type,layout_json,bit_width)
+VALUES(?1,?2,?3,(SELECT layout_json FROM net_layout WHERE module = ?4 AND name = ?2),NULLIF(?5,0))
 )sql");
     Statement insert_port(db, R"sql(
 INSERT INTO module_ports(module_id,name,direction,net_id)
@@ -287,7 +299,7 @@ VALUES(?1,?2,?3,?4,?5,?6,NULLIF(?7,''))
                 file_ids.at(utf8(loc.file)), loc.start_line, loc.end_line, module.name));
         }
         for (const auto& net : module.nets) {
-            nets.emplace(net.name, insert_net.insert(id, net.name, net.data_type, module.name));
+            nets.emplace(net.name, insert_net.insert(id, net.name, net.data_type, module.name, net.bit_width));
         }
         for (const auto& port : module.ports) insert_port.insert(id, port.name, port.direction);
         for (const auto& endpoint : module.endpoints) {
@@ -337,11 +349,15 @@ json Storage::module(const std::string& name) const {
     json ports = json::array(), instances = json::array(), nets = json::array();
     {
         Statement query(db, R"sql(
-SELECT p.name,p.direction FROM module_ports p JOIN modules m ON m.id = p.module_id
+SELECT p.name,p.direction,n.bit_width FROM module_ports p JOIN modules m ON m.id = p.module_id
+LEFT JOIN nets n ON n.id = p.net_id
 WHERE m.name = ?1 ORDER BY p.rowid
 )sql");
         query.bind(name);
-        while (query.next()) ports.push_back({{"name", query.text(0)}, {"direction", query.text(1)}});
+        while (query.next()) {
+            ports.push_back({{"name", query.text(0)}, {"direction", query.text(1)},
+                             {"bit_width", query.nullable_number(2)}});
+        }
     }
     {
         Statement query(db, R"sql(
@@ -357,7 +373,7 @@ WHERE m.name = ?1 ORDER BY i.id
     }
     {
         Statement query(db, R"sql(
-SELECT n.id,n.name,n.data_type,n.layout_json FROM nets n JOIN modules m ON m.id = n.module_id
+SELECT n.id,n.name,n.data_type,n.layout_json,n.bit_width FROM nets n JOIN modules m ON m.id = n.module_id
 WHERE m.name = ?1 ORDER BY n.id
 )sql");
         Statement connections(db, R"sql(
@@ -373,7 +389,8 @@ WHERE e.net_id = ?1 ORDER BY e.id
                                      {"role", connections.text(2)}});
             }
             nets.push_back({{"name", query.text(1)}, {"data_type", query.text(2)},
-                            {"layout", layout(query.text(3), query.text(1))}, {"endpoints", std::move(endpoints)}});
+                            {"layout", layout(query.text(3), query.text(1))}, {"endpoints", std::move(endpoints)},
+                            {"bit_width", query.nullable_number(4)}});
         }
     }
     json blocks = json::array(), domains = json::array();

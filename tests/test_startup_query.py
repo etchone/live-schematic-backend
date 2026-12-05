@@ -227,7 +227,7 @@ def test_startup_query(executable):
         top.write_text(shifted_top.replace("module top(", "module pending_update("), encoding="utf-8")
         for label, invalid_leaf in (
             ("missing endmodule", LEAF.removesuffix("endmodule\n")),
-            ("unsupported parameterized module", "module leaf #(parameter WIDTH = 1) ();\nendmodule\n"),
+            ("missing parameter value", "module leaf #(parameter int WIDTH = ) ();\nendmodule\n"),
             ("missing source file", None),
         ):
             if invalid_leaf is None:

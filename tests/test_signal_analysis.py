@@ -150,7 +150,7 @@ def test_signals(executable):
         fresh = cwd / "fresh.db"
         with service(executable, cwd, manifest, fresh) as port:
             check_graph(port, fresh, source)
-            expect_version(fresh, 2)
+            expect_version(fresh, 3)
 
         legacy = cwd / "legacy.db"
         with closing(sqlite3.connect(legacy)) as conn, conn:
@@ -171,20 +171,20 @@ def test_signals(executable):
             conn.execute("DROP TRIGGER fail_migration_import")
         with service(executable, cwd, manifest, legacy) as port:
             check_graph(port, legacy, source, migrated=True)
-            expect_version(legacy, 2)
+            expect_version(legacy, 3)
 
         shifted = "// Shift source ranges before reopening the migrated database.\n" + fixture
         source.write_text(shifted, encoding="utf-8")
         with service(executable, cwd, manifest, legacy) as port:
             check_graph(port, legacy, source, offset=1, migrated=True)
-            expect_version(legacy, 2)
+            expect_version(legacy, 3)
         baseline = snapshot(legacy)
-        invalid = shifted.replace("assign a = b & c;", "initial a = b;", 1)
-        require(invalid != shifted, "unsupported syntax fixture must replace the original assign")
+        invalid = shifted.replace("assign a = b & c;", "assign a = ;", 1)
+        require(invalid != shifted, "malformed syntax fixture must replace the original assign")
         source.write_text(invalid, encoding="utf-8")
-        expect_startup_failure(executable, cwd, manifest, legacy, "unsupported initial block",
+        expect_startup_failure(executable, cwd, manifest, legacy, "missing assignment expression",
                                diagnostic=f"{source}:12:")
-        equal(snapshot(legacy), baseline, "unsupported syntax preserves the last committed graph")
+        equal(snapshot(legacy), baseline, "malformed syntax preserves the last committed graph")
 
 
 def main():
