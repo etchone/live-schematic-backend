@@ -29,4 +29,9 @@ if(TARGET live-schematic-backend)
         COMMAND ${Python3_EXECUTABLE} ${CMAKE_CURRENT_SOURCE_DIR}/test_signal_analysis.py
                 --executable $<TARGET_FILE:live-schematic-backend>)
     set_tests_properties(backend_signal_analysis PROPERTIES TIMEOUT 120)
+    add_test(
+        NAME backend_reparse
+        COMMAND ${Python3_EXECUTABLE} ${CMAKE_CURRENT_SOURCE_DIR}/test_reparse.py
+                --executable $<TARGET_FILE:live-schematic-backend>)
+    set_tests_properties(backend_reparse PROPERTIES TIMEOUT 120)
 endif()

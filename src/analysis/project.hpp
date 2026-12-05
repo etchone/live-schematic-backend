@@ -38,12 +38,19 @@ struct Module {
     std::vector<BlockAccess> accesses;
 };
 
-// Supports ANSI module ports, wire/reg/logic declarations, simple child
-// instances, and assign/always/always_ff blocks using simple net expressions.
-// A leading if matching the polarity of one of two edge events identifies an
-// asynchronous reset. Its condition is represented by the domain. Unsupported
-// syntax or unresolved references throw with a file and line. Source ranges
-// are inclusive and one-based.
+struct SourceSnapshot {
+    std::filesystem::path file;
+    std::string text;
+    std::filesystem::file_time_type mtime;
+};
+
+SourceSnapshot read_source_snapshot(const std::filesystem::path& file);
+
+// Supports ANSI ports, wire/reg/logic, simple instances and simple signal blocks.
+// Source ranges are inclusive and one-based. When allow_missing_modules is true,
+// an instance with a missing target definition has no bound endpoints.
+std::vector<Module> analyze(const std::vector<SourceSnapshot>& sources,
+                            bool allow_missing_modules = false);
 std::vector<Module> analyze(const std::vector<std::filesystem::path>& sources);
 
 }  // namespace live_schematic

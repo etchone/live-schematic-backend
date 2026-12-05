@@ -1,6 +1,7 @@
 #include "project.hpp"
 
 #include <algorithm>
+#include <cstdint>
 #include <fstream>
 #include <iterator>
 #include <stdexcept>
@@ -137,7 +138,8 @@ std::string read_source(const Path& file) {
 
 class Parser {
 public:
-    explicit Parser(const Path& file) : file_(file), source_(read_source(file)), tokens_(lex(file, source_)) {}
+    explicit Parser(const SourceSnapshot& source)
+        : file_(source.file), tokens_(lex(file_, source.text)) {}
 
     std::vector<Draft> parse() {
         std::vector<Draft> modules;
@@ -147,7 +149,6 @@ public:
 
 private:
     const Path& file_;
-    std::string source_;
     std::vector<Token> tokens_;
     std::size_t cursor_ = 0;
 
@@ -429,7 +430,19 @@ private:
         return id;
     }
 
+    std::string block_name(std::size_t first, const std::string& kind) const {
+        // Hash tokens rather than lines so comments and formatting do not change the name.
+        std::uint64_t hash = 14695981039346656037ULL;
+        constexpr auto prime = 1099511628211ULL;
+        for (auto index = first; index < cursor_; ++index) {
+            for (const unsigned char byte : tokens_[index].text) hash = (hash ^ byte) * prime;
+            hash *= prime;
+        }
+        return kind + '@' + std::to_string(hash);
+    }
+
     void functional_block(Draft& draft) {
+        const auto first = cursor_;
         const auto start = line();
         const auto kind = std::string(tokens_[cursor_++].text);
         Accesses accesses;
@@ -441,7 +454,7 @@ private:
             statement(accesses);
         }
         const auto end = last_line();
-        auto block = kind + '@' + std::to_string(start) + ':' + std::to_string(end);
+        auto block = block_name(first, kind);
         const auto count = ++draft.block_names[block];
         if (count > 1) block += ':' + std::to_string(count);
         draft.module.blocks.push_back({block, kind, {file_, start, end}, std::move(domain_id)});
@@ -477,14 +490,22 @@ private:
 };
 
 void bind(Draft& owner, const std::vector<Draft>& modules,
-          const std::unordered_map<std::string, std::size_t>& index) {
+          const std::unordered_map<std::string, std::size_t>& index, bool allow_missing_modules) {
     for (std::size_t i = 0; i < owner.module.instances.size(); ++i) {
         const auto& instance = owner.module.instances[i];
         const auto& file = instance.source.file;
         const auto target = index.find(instance.target);
-        if (target == index.end()) fail(file, instance.source.start_line, "unknown module: " + instance.target);
-        const auto& definition = modules[target->second];
         const auto& connections = owner.connections[i];
+        for (const auto& connection : connections) {
+            if (!connection.net.empty() && owner.nets.count(connection.net) == 0) {
+                fail(file, connection.line, "undeclared net: " + connection.net);
+            }
+        }
+        if (target == index.end()) {
+            if (allow_missing_modules) continue;
+            fail(file, instance.source.start_line, "unknown module: " + instance.target);
+        }
+        const auto& definition = modules[target->second];
         std::unordered_set<std::size_t> seen;
         for (std::size_t j = 0; j < connections.size(); ++j) {
             const auto& connection = connections[j];
@@ -498,7 +519,6 @@ void bind(Draft& owner, const std::vector<Draft>& modules,
                 fail(file, connection.line, "too many positional port connections");
             }
             if (connection.net.empty()) continue;
-            if (owner.nets.count(connection.net) == 0) fail(file, connection.line, "undeclared net: " + connection.net);
             const auto& port = definition.module.ports[port_index];
             auto& endpoints = owner.module.endpoints;
             if (port.direction != "input") endpoints.push_back({connection.net, instance.name, port.name, "driver"});
@@ -509,22 +529,38 @@ void bind(Draft& owner, const std::vector<Draft>& modules,
 
 }  // namespace
 
-std::vector<Module> analyze(const std::vector<Path>& sources) {
+SourceSnapshot read_source_snapshot(const Path& file) {
+    const auto mtime = std::filesystem::last_write_time(file);
+    auto text = read_source(file);
+    if (std::filesystem::last_write_time(file) != mtime) {
+        fail(file, 1, "RTL source changed while reading");
+    }
+    return {file, std::move(text), mtime};
+}
+
+std::vector<Module> analyze(const std::vector<SourceSnapshot>& sources, bool allow_missing_modules) {
     std::vector<Draft> drafts;
     std::unordered_map<std::string, std::size_t> index;
     for (const auto& source : sources) {
         for (auto& draft : Parser(source).parse()) {
             if (!index.emplace(draft.module.name, drafts.size()).second) {
-                fail(source, draft.module.source.start_line, "duplicate module: " + draft.module.name);
+                fail(source.file, draft.module.source.start_line, "duplicate module: " + draft.module.name);
             }
             drafts.push_back(std::move(draft));
         }
     }
-    for (auto& draft : drafts) bind(draft, drafts, index);
+    for (auto& draft : drafts) bind(draft, drafts, index, allow_missing_modules);
     std::vector<Module> result;
     result.reserve(drafts.size());
     for (auto& draft : drafts) result.push_back(std::move(draft.module));
     return result;
+}
+
+std::vector<Module> analyze(const std::vector<Path>& sources) {
+    std::vector<SourceSnapshot> snapshots;
+    snapshots.reserve(sources.size());
+    for (const auto& source : sources) snapshots.push_back(read_source_snapshot(source));
+    return analyze(snapshots);
 }
 
 }  // namespace live_schematic

@@ -1,7 +1,6 @@
-#include "analysis/project.hpp"
+#include "app/project_service.hpp"
 #include "http/server.hpp"
 #include "project/filelist.hpp"
-#include "storage/storage.hpp"
 
 #include <charconv>
 #include <exception>
@@ -30,11 +29,8 @@ int main(int argc, char* argv[]) {
         }
     }
     try {
-        const auto sources = load_filelist(path_from_utf8(argv[2]));
-        const auto modules = analyze(sources);
-        Storage storage(path_from_utf8(argv[3]));
-        storage.publish(sources, modules);
-        serve(storage, static_cast<std::uint16_t>(port));
+        ProjectService service(path_from_utf8(argv[2]), path_from_utf8(argv[3]));
+        serve(service, static_cast<std::uint16_t>(port));
     } catch (const std::exception& error) {
         std::cerr << error.what() << '\n';
         return 1;

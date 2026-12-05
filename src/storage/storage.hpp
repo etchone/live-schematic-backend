@@ -11,7 +11,7 @@ namespace live_schematic {
 class Storage {
 public:
     explicit Storage(const std::filesystem::path& database);
-    void publish(const std::vector<std::filesystem::path>& sources, const std::vector<Module>& modules);
+    void publish(const std::vector<SourceSnapshot>& sources, const std::vector<Module>& modules);
     nlohmann::json module(const std::string& name) const;
     nlohmann::json module_source(const std::string& name) const;
     nlohmann::json instance_source(const std::string& module, const std::string& instance) const;

@@ -18,6 +18,7 @@ if(BUILD_SERVER)
 
     add_executable(live-schematic-backend
         src/app/backend.cpp
+        src/app/project_service.cpp
         src/analysis/project.cpp
         src/http/server.cpp
         src/storage/storage.cpp)

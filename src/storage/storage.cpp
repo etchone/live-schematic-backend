@@ -160,11 +160,11 @@ void add_name(std::set<std::string>& names, const std::string& name, const std::
     }
 }
 
-std::map<std::string, Id> validate(const std::vector<std::filesystem::path>& sources,
+std::map<std::string, Id> validate(const std::vector<SourceSnapshot>& sources,
                                    const std::vector<Module>& modules) {
     std::map<std::string, Id> files;
-    for (const auto& file : sources) {
-        files.try_emplace(utf8(file), std::filesystem::last_write_time(file).time_since_epoch().count());
+    for (const auto& source : sources) {
+        files.try_emplace(utf8(source.file), source.mtime.time_since_epoch().count());
     }
     const auto check_source = [&files](const SourceRange& range) {
         if (!files.count(utf8(range.file)) || range.start_line < 1 || range.end_line < range.start_line) {
@@ -218,7 +218,7 @@ Storage::Storage(const std::filesystem::path& database) {
     sql(raw, "PRAGMA foreign_keys = ON");
 }
 
-void Storage::publish(const std::vector<std::filesystem::path>& sources, const std::vector<Module>& modules) {
+void Storage::publish(const std::vector<SourceSnapshot>& sources, const std::vector<Module>& modules) {
     const auto files = validate(sources, modules);
     auto* db = db_.get();
     Transaction transaction(db, "BEGIN IMMEDIATE");

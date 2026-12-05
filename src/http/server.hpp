@@ -4,7 +4,7 @@
 
 namespace live_schematic {
 
-class Storage;
-void serve(const Storage& storage, std::uint16_t port);
+class ProjectService;
+void serve(ProjectService& service, std::uint16_t port);
 
 }  // namespace live_schematic
