@@ -8,7 +8,7 @@ as ``logic_block_members`` rows with ``kind='logic_block'``; the REST response
 derives ``parent_id`` from those rows and never reads a column for it.  Every
 assertion compares the complete list, identifiers, parent links, member
 multisets, HTTP status codes, and SQLite snapshots, so a partial implementation,
-a lost layout, an orphaned member, a second source of nesting truth, or an
+a lost member, an orphaned member, a second source of nesting truth, or an
 accidental RTL write fails the test.
 """
 from __future__ import annotations
@@ -33,7 +33,8 @@ GRAPH = "/api/modules/"
 BLOCKS = "/logic-blocks"
 FILE_REPARSE = "/api/reparse/file"
 FULL_REPARSE = "/api/reparse"
-BLOCK_FIELDS = {"id", "name", "parent_id", "layout", "members"}
+# A logic block carries no layout: a layout is one document per module variant.
+BLOCK_FIELDS = {"id", "name", "parent_id", "members"}
 MEMBER_KINDS = {"instance", "block", "logic_block"}
 ZERO_ORPHANS = {"member_rows": 0, "instances": 0, "blocks": 0, "logic_blocks": 0}
 
@@ -128,8 +129,6 @@ def block_list(port, module, parameters=None):
         require(type(row["id"]) is int, f"{module} logic block id must be an integer: {row!r}")
         require(row["parent_id"] is None or type(row["parent_id"]) is int,
                 f"{module} logic block parent_id must be null or an integer: {row!r}")
-        require(row["layout"] is None or isinstance(row["layout"], dict),
-                f"{module} logic block layout must be null or an object: {row!r}")
         require(isinstance(row["members"], list), f"{module} logic block members must be an array")
         for member in row["members"]:
             require(isinstance(member, dict), f"{module} member must be an object: {member!r}")
@@ -295,8 +294,7 @@ def check_create(port, db):
     status, control = request(port, "POST", logic_url("top"), {"name": "control"},
                               expected_status=201)
     status, alu = request(port, "POST", logic_url("top"),
-                          {"name": "alu", "parent": datapath["id"], "layout": {"x": 3, "y": 4}},
-                          expected_status=201)
+                          {"name": "alu", "parent": datapath["id"]}, expected_status=201)
     equal({datapath["name"], control["name"], alu["name"]},
           {"datapath", "control", "alu"}, "created logic-block names")
     require(datapath["id"] < control["id"] < alu["id"],
@@ -313,8 +311,6 @@ def check_create(port, db):
           "top block ids")
     equal([row["parent_id"] for row in rows], [None, None, datapath["id"]],
           "top block parent links")
-    equal([row["layout"] for row in rows], [None, None, {"x": 3, "y": 4}],
-          "top block layouts")
     # Nesting lives only in the member table: POST parent must publish the child
     # in the parent's members immediately, not just derive parent_id.
     equal([row["members"] for row in rows],
@@ -323,20 +319,18 @@ def check_create(port, db):
     equal(get(port, GRAPH + "top")["logic_blocks"], rows, "module graph logic_blocks")
 
     module = default_module_id(db, "top")
-    stored = query(db, "SELECT id,module_id,name,layout_json FROM logic_blocks "
+    stored = query(db, "SELECT id,module_id,name FROM logic_blocks "
                        "WHERE module_id = ? ORDER BY id", (module,))
     equal([(row[0], row[1], row[2]) for row in stored],
           [(datapath["id"], module, "datapath"),
            (control["id"], module, "control"),
            (alu["id"], module, "alu")], "stored top logic blocks")
-    equal([None if row[3] is None else json.loads(row[3]) for row in stored],
-          [None, None, {"x": 3, "y": 4}], "stored top block layouts")
     equal(stored_parents(db, module), {"alu": "datapath"},
           "the member table is the only stored nesting authority")
     equal(query(db, "SELECT COUNT(*) FROM logic_blocks WHERE name = 'datapath'"), [(2,)],
           "the same name is allowed in two modules")
-    equal(block_map(port, "leaf")["datapath"]["layout"], None,
-          "the second module's block has its own layout")
+    equal(block_map(port, "leaf")["datapath"]["name"], "datapath",
+          "the second module has its own block of the same name")
 
     # PATCH parent null must clear the derived parent_id *and* delete the member
     # row.  The link is seeded through PUT first so this probe does not depend on
@@ -454,7 +448,11 @@ def check_errors(port, db, datapath, control, alu, leaf_datapath, names):
     # Update failures.
     fail("PATCH", block_url("top", 999999), {"name": "x"}, 404, "update of an unknown block")
     fail("PATCH", block_url("top", 999999), {"layout": {"x": 1}}, 404,
-         "layout update of an unknown block")
+         "update with a removed layout field of an unknown block")
+    fail("PATCH", block_url("top", control["id"]), {"layout": {"x": 1}}, 400,
+         "a logic block no longer accepts a layout field")
+    fail("POST", logic_url("top"), {"name": "laid_out", "layout": {"x": 1}}, 400,
+         "a new logic block no longer accepts a layout field")
     fail("PATCH", block_url("top", control["id"]), {"name": "datapath"}, 409,
          "rename onto a sibling name")
     fail("PATCH", block_url("top", control["id"]), {"parent": 999999}, 400,
@@ -548,27 +546,20 @@ def check_patch(port, db, datapath, control, alu, assign):
                    ("logic_block", "alu2"): 1}),
           "datapath members after the nested rename")
 
-    # Layout can be set, replaced, and cleared through PATCH.
-    request(port, "PATCH", block_url("top", alu["id"]),
-            {"layout": {"w": 10, "h": 20}}, expected_status=200)
-    equal(block_map(port, "top")["alu2"]["layout"], {"w": 10, "h": 20}, "stored layout object")
-    equal(json.loads(query(db, "SELECT layout_json FROM logic_blocks WHERE id = ?",
-                           (alu["id"],))[0][0]), {"w": 10, "h": 20}, "database layout object")
-    request(port, "PATCH", block_url("top", alu["id"]), {"layout": {"w": 30}},
-            expected_status=200)
-    equal(block_map(port, "top")["alu2"]["layout"], {"w": 30}, "replaced layout object")
-    request(port, "PATCH", block_url("top", alu["id"]), {"layout": None}, expected_status=200)
-    require(block_map(port, "top")["alu2"]["layout"] is None, "null layout must clear the row")
-    equal(query(db, "SELECT layout_json FROM logic_blocks WHERE id = ?", (alu["id"],)),
-          [(None,)], "stored null layout")
-
-    # The datapath layout survives all of the above and is still distinct.
-    equal(block_map(port, "top")["datapath"]["layout"], None, "datapath layout stays empty")
+    # A logic block has no layout of its own any more: the field is rejected by
+    # both writers, so a client cannot keep a second copy next to the document.
+    expect_error(port, db, "PATCH", block_url("top", alu["id"]), {"layout": {"w": 10, "h": 20}},
+                 400, "PATCH layout on an existing block")
+    expect_error(port, db, "PATCH", block_url("top", alu["id"]), {"layout": None},
+                 400, "PATCH null layout on an existing block")
+    expect_error(port, db, "POST", logic_url("top"), {"name": "laid_out", "layout": {}},
+                 400, "POST layout on a new block")
+    equal(set(block_map(port, "top")["alu2"]), BLOCK_FIELDS, "alu2 fields after the rejects")
 
 
 def check_delete(port, db, datapath):
     status, parent = request(port, "POST", logic_url("top"),
-                             {"name": "temp_parent", "layout": {"x": 9}}, expected_status=201)
+                             {"name": "temp_parent"}, expected_status=201)
     status, child = request(port, "POST", logic_url("top"),
                             {"name": "temp_child", "parent": parent["id"]},
                             expected_status=201)
@@ -686,7 +677,7 @@ def check_delete(port, db, datapath):
 
 
 def check_schema(db):
-    expect_version(db, 6)
+    expect_version(db, 7)
     with closing(sqlite3.connect(db.as_uri() + "?mode=ro", uri=True)) as conn:
         tables = {row[0] for row in conn.execute(
             "SELECT name FROM sqlite_master WHERE type = 'table'")}
@@ -695,11 +686,9 @@ def check_schema(db):
         # Nesting is stored only in logic_block_members; the block row carries no
         # parent column at all.
         columns = {row[1]: row for row in conn.execute("PRAGMA table_info(logic_blocks)")}
-        equal(set(columns), {"id", "module_id", "name", "layout_json"},
-              "logic_blocks columns")
+        equal(set(columns), {"id", "module_id", "name"}, "logic_blocks columns")
         require("parent_id" not in columns,
                 f"logic_blocks must not store nesting in a column:{sorted(columns)!r}")
-        equal(columns["layout_json"][3], 0, "logic_blocks.layout_json allows NULL")
         members = {row[1]: row for row in conn.execute("PRAGMA table_info(logic_block_members)")}
         missing = {"logic_block_id", "kind", "member_id"} - set(members)
         require(not missing, f"logic_block_members is missing columns {sorted(missing)}")
@@ -780,9 +769,9 @@ def test_api(executable):
 def check_variant_blocks(port, db):
     equal(block_list(port, "leaf"), [], "initial default variant blocks")
     status, default_block = request(port, "POST", logic_url("leaf"),
-                                    {"name": "dp", "layout": {"x": 1}}, expected_status=201)
+                                    {"name": "dp"}, expected_status=201)
     status, narrow_block = request(port, "POST", logic_url("leaf", {"W": "4"}),
-                                   {"name": "dp", "layout": {"x": 2}}, expected_status=201)
+                                   {"name": "dp"}, expected_status=201)
     require(default_block["id"] != narrow_block["id"],
             "the same block name in two variants must not share a row")
 
@@ -792,8 +781,8 @@ def check_variant_blocks(port, db):
           "default variant block id")
     equal([row["id"] for row in narrow_rows], [narrow_block["id"]],
           "W=4 variant block id")
-    equal(default_rows[0]["layout"], {"x": 1}, "default variant layout")
-    equal(narrow_rows[0]["layout"], {"x": 2}, "W=4 variant layout")
+    equal([row["name"] for row in default_rows], ["dp"], "default variant block name")
+    equal([row["name"] for row in narrow_rows], ["dp"], "W=4 variant block name")
 
     # A block created in one variant is invisible in the other.
     status, narrow_control = request(port, "POST", logic_url("leaf", {"W": "4"}),
@@ -830,8 +819,8 @@ def test_variants(executable):
                 SELECT COUNT(*) FROM logic_blocks b JOIN modules m ON m.id = b.module_id
                 WHERE m.name = 'leaf' AND m.parameters = '{"W":"4"}'
             """), [(0,)], "retired variant blocks are deleted")
-            equal(block_list(port, "leaf")[0]["layout"], {"x": 1},
-                  "default variant layout survives the retirement")
+            equal(block_list(port, "leaf")[0]["name"], "dp",
+                  "the default variant block survives the retirement")
             equal({row["name"] for row in block_list(port, "leaf")}, {"dp"},
                   "default variant blocks survive the retirement")
             equal(block_list(port, "leaf", {"W": "1"}), [],
@@ -858,7 +847,6 @@ def block_state(port, module, db=None):
             parent = by_id[row["parent_id"]]
         state[row["name"]] = {
             "parent": parent,
-            "layout": row["layout"],
             "members": sorted((member["kind"], member["name"]) for member in row["members"]),
         }
         # The derived parent must agree with the only stored nesting source.
@@ -886,7 +874,7 @@ def check_reparse_setup(port):
     _, instances, blocks = graph_names(port, "top")
     assign = sole_block(blocks, "assign", "top")
     status, datapath = request(port, "POST", logic_url("top"),
-                               {"name": "datapath", "layout": {"x": 11, "y": 22}},
+                               {"name": "datapath"},
                                expected_status=201)
     status, control = request(port, "POST", logic_url("top"), {"name": "control"},
                               expected_status=201)
@@ -917,7 +905,7 @@ def test_reparse(executable):
                   sorted([("instance", "g[0].u"), ("instance", "g[1].u"),
                           ("block", names["assign"]), ("logic_block", "alu")]),
                   "initial datapath members")
-            equal(before["alu"], {"parent": "datapath", "layout": None,
+            equal(before["alu"], {"parent": "datapath",
                                   "members": [("instance", "u_narrow")]}, "initial alu state")
 
             # A full reparse republishes every module and rebinds the blocks.
@@ -939,17 +927,17 @@ def test_reparse(executable):
             equal(set(after), {"datapath", "control", "alu"},
                   "logic blocks survive the retired instance")
             equal(after["datapath"],
-                  {"parent": None, "layout": {"x": 11, "y": 22},
+                  {"parent": None,
                    "members": sorted([("instance", "g[0].u"),
                                       ("block", names["assign"]),
                                       ("logic_block", "alu")])},
                   "retired generate member is removed from the attribution")
-            equal(after["control"], {"parent": None, "layout": None,
+            equal(after["control"], {"parent": None,
                                      "members": [("instance", "u_wide")]},
                   "unrelated memberships survive the reparse")
-            equal(after["alu"], {"parent": "datapath", "layout": None,
+            equal(after["alu"], {"parent": "datapath",
                                  "members": [("instance", "u_narrow")]},
-                  "child relationship and layout survive the reparse")
+                  "child relationship survives the reparse")
             equal(orphan_counts(db), ZERO_ORPHANS, "reparse leaves no orphans")
 
             # A failed parse keeps the committed blocks.

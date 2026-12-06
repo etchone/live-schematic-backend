@@ -53,25 +53,32 @@ public:
                                  const std::map<std::string, std::string>& parameters,
                                  const std::string& block, const nlohmann::json& body);
 
-    // A layout is an opaque JSON object or null, stored per (module variant,
-    // object name). Only the names present in the maps are written: this is a
-    // merge, not a replacement. An unknown module variant or object name
-    // rejects the whole request, so one transaction writes all or nothing.
-    using LayoutMap = std::map<std::string, nlohmann::json>;
-    // The request body's instances or nets member, or an empty map when it is
-    // absent or null. Values must be objects or null; anything else is rejected.
-    static LayoutMap layout_map(const nlohmann::json& body, const char* field);
+    // A layout is one opaque canvas document per (module, parameter variant).
+    // The backend only requires it to be a JSON object and never interprets its
+    // members. module_layouts has no foreign key, so reparse neither reads nor
+    // writes it: a variant that disappears keeps its document, and the document
+    // is served again unchanged once the variant is published once more.
+    // module() also carries the document as its top-level "layout" member.
+    // Both lookups return {module_name: json} instead of reporting "not found"
+    // as json null, because a variant without a document is a normal state.
+    nlohmann::json layout(const std::string& module,
+                          const std::map<std::string, std::string>& parameters = {}) const;
+    bool module_exists(const std::string& module, const std::map<std::string, std::string>& parameters) const;
+    // Whole-document replacement. Throws the same QueryError as a query for an
+    // unknown parameter name, and RequestError::not_found for an unknown module
+    // variant; the caller checks existence before clearing.
     void write_layout(const std::string& module, const std::map<std::string, std::string>& parameters,
-                      const LayoutMap& instances, const LayoutMap& nets);
+                      const nlohmann::json& document);
+    void clear_layout(const std::string& module, const std::map<std::string, std::string>& parameters);
 
 private:
     using Id = sqlite3_int64;
 
     Id variant(const std::string& name, const std::map<std::string, std::string>& parameters) const;
+    nlohmann::json layout_document(Id module) const;
     Id logic_block_id(Id module, const std::string& key) const;
     Id logic_block_by_name(Id module, const std::string& name) const;
     Id member_id(Id module, const std::string& kind, const std::string& name) const;
-    void write_layouts(Id module, const char* table, const LayoutMap& layouts) const;
     Id parent_id(Id module, const nlohmann::json& value) const;
     // The member row naming this block is its only parent link.
     Id parent_of(Id block) const;

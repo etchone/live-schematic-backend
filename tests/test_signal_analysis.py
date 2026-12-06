@@ -15,8 +15,9 @@ from test_startup_query import check_source, equal, expect_startup_failure, get,
 
 FIXTURES = Path(__file__).resolve().parent / "fixtures"
 MODULE_URL = "/api/modules/signals"
-INSTANCE_LAYOUT = {"x": 17, "y": 29}
-NET_LAYOUT = {"points": [[1, 2], [3, 4]]}
+# One opaque whole-canvas document per module variant.
+LAYOUT_DOCUMENT = {"nodes": [{"id": "u_sink", "at": [17, 29]}],
+                   "wires": [{"points": [[1, 2], [3, 4]]}]}
 
 
 # Domain expectations use signal names and edges instead of generated identifiers.
@@ -109,7 +110,7 @@ def check_blocks(graph, db, source, nets, domains, offset):
     equal(seen, set(BLOCKS), "functional block source lines")
 
 
-def check_graph(port, db, source, offset=0, layouts=False):
+def check_graph(port, db, source, offset=0, documents=None):
     graph = get(port, MODULE_URL)
     equal(graph["name"], "signals", "signals module name")
     check_source(graph["source"], db, source, 4 + offset, 39 + offset, "signals module")
@@ -123,11 +124,15 @@ def check_graph(port, db, source, offset=0, layouts=False):
     equal(instance["target"], "sink", "sink target module")
     check_source(instance["source"], db, source, 9 + offset, 9 + offset, "sink instance")
     equal(get(port, MODULE_URL + "/instances/u_sink/source"), instance["source"], "instance source query")
-    equal(instance["layout"], INSTANCE_LAYOUT if layouts else None, "instance layout")
+    # A layout is a whole-module document now: no instance or net carries one.
+    equal(set(instance), {"name", "target", "parameters", "source"},
+          "instance fields without a layout")
     nets = by_name(graph["nets"], "nets")
     net = nets["a"]
     equal(net["data_type"], "wire", "output net type")
-    equal(net["layout"], NET_LAYOUT if layouts else None, "net layout")
+    equal(set(net), {"name", "data_type", "bit_width", "endpoints"},
+          "net fields without a layout")
+    equal(graph["layout"], documents, "signals layout document")
     endpoints = objects(net["endpoints"], "a endpoints")
     equal([(row["instance"], row["port"], row["role"]) for row in endpoints],
           [("u_sink", "d", "consumer")], "a instance endpoint")
@@ -140,16 +145,25 @@ def expect_version(db, version):
         equal(conn.execute("PRAGMA foreign_key_check").fetchall(), [], "SQLite foreign keys")
 
 
-def write_layouts(db):
-    """Give the instance and net layouts in the committed v6 database."""
+def published_parameters(db, name):
+    with closing(sqlite3.connect(db.as_uri() + "?mode=ro", uri=True)) as conn:
+        return [row[0] for row in conn.execute(
+            "SELECT parameters FROM modules WHERE name = ? ORDER BY parameters", (name,))]
+
+
+def write_layout_document(db):
+    """Store the opaque layout document of the committed signals variant."""
     with closing(sqlite3.connect(db)) as conn, conn:
-        for table, entity, layout in (("instances", "u_sink", json.dumps(INSTANCE_LAYOUT)),
-                                      ("nets", "a", json.dumps(NET_LAYOUT))):
-            where = "WHERE name = ? AND module_id = (SELECT id FROM modules WHERE name = ?)"
-            cursor = conn.execute(f"UPDATE {table} SET layout_json = ? {where}", (layout, entity, "signals"))
-            equal(cursor.rowcount, 1, f"{table}.{entity} layout row count")
-            equal(conn.execute(f"SELECT layout_json FROM {table} {where}", (entity, "signals")).fetchone(),
-                  (layout,), f"{table}.{entity} stored layout")
+        variants = published_parameters(db, "signals")
+        require(len(variants) == 1,
+                f"the signals fixture publishes exactly one variant, got {variants!r}")
+        conn.execute(
+            "INSERT INTO module_layouts(module_name,parameters,layout_json,updated_at) "
+            "VALUES('signals', ?, ?, strftime('%s','now'))",
+            (variants[0], json.dumps(LAYOUT_DOCUMENT)))
+        equal(conn.execute("SELECT module_name, parameters, layout_json FROM module_layouts").fetchall(),
+              [("signals", variants[0], json.dumps(LAYOUT_DOCUMENT))],
+              "the signals layout document row")
 
 
 def test_signals(executable):
@@ -163,11 +177,12 @@ def test_signals(executable):
         database = cwd / "signals.db"
         with service(executable, cwd, manifest, database) as port:
             check_graph(port, database, source)
-            expect_version(database, 6)
+            expect_version(database, 7)
 
-        # Layouts live in the committed v6 schema. A publish write failure must
-        # leave that schema, its version, and the layouts exactly as they were.
-        write_layouts(database)
+        # The layout document lives in module_layouts, which a publish never
+        # reads or rewrites. A publish write failure must leave the schema, its
+        # version, and that document exactly as they were.
+        write_layout_document(database)
         with closing(sqlite3.connect(database)) as conn, conn:
             conn.execute("""
                 CREATE TRIGGER fail_publish BEFORE INSERT ON nets
@@ -178,19 +193,19 @@ def test_signals(executable):
         committed = snapshot(database)
         expect_startup_failure(executable, cwd, manifest, database, "publish write failure",
                                diagnostic="fixture publish write failure")
-        equal(snapshot(database), committed, "failed publish preserves the v6 schema and layouts")
-        expect_version(database, 6)
+        equal(snapshot(database), committed, "failed publish preserves the v7 schema and the layout document")
+        expect_version(database, 7)
         with closing(sqlite3.connect(database)) as conn, conn:
             conn.execute("DROP TRIGGER fail_publish")
         with service(executable, cwd, manifest, database) as port:
-            check_graph(port, database, source, layouts=True)
-            expect_version(database, 6)
+            check_graph(port, database, source, documents=LAYOUT_DOCUMENT)
+            expect_version(database, 7)
 
         shifted = "// Shift source ranges on the next import.\n" + fixture
         source.write_text(shifted, encoding="utf-8")
         with service(executable, cwd, manifest, database) as port:
-            check_graph(port, database, source, offset=1, layouts=True)
-            expect_version(database, 6)
+            check_graph(port, database, source, offset=1, documents=LAYOUT_DOCUMENT)
+            expect_version(database, 7)
         baseline = snapshot(database)
         invalid = shifted.replace("assign a = b & c;", "assign a = ;", 1)
         require(invalid != shifted, "malformed syntax fixture must replace the original assign")

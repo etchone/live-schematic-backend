@@ -89,6 +89,20 @@ def service(executable, cwd, manifest, db):
                     proc.wait()
 
 
+def raw_get(port, path):
+    """GET any path; returns (status, body). The body need not be an object.
+
+    ``get`` refuses non-object bodies, but a layout endpoint legitimately
+    answers ``null`` for a variant that has no document yet.
+    """
+    with closing(HTTPConnection("127.0.0.1", port, timeout=3)) as conn:
+        conn.request("GET", path)
+        response = conn.getresponse()
+        body = response.read()
+    require(body, f"GET {path} returned an empty body")
+    return response.status, json.loads(body)
+
+
 def get(port, path, expected_status=200):
     with closing(HTTPConnection("127.0.0.1", port, timeout=3)) as conn:
         conn.request("GET", path)
@@ -115,7 +129,7 @@ def named(items, context):
     return result
 
 
-def check_graph(port, db, top, leaf, offset=0, instance_layout=None, net_layout=None):
+def check_graph(port, db, top, leaf, offset=0, documents=None):
     top_url = "/api/modules/top"
     leaf_url = "/api/modules/leaf"
     graph = get(port, top_url)
@@ -147,43 +161,52 @@ def check_graph(port, db, top, leaf, offset=0, instance_layout=None, net_layout=
         check_source(row["source"], db, top, start + offset, end + offset, f"{name} source")
         equal(get(port, f"{top_url}/instances/{name}/source"), row["source"],
               f"{name} /source response")
-        equal(row["layout"], instance_layout if name == "u_named" else None, f"{name} layout")
+        # A layout is a whole-module document now, so an instance carries none.
+        equal(set(row), {"name", "target", "parameters", "source"}, f"{name} instance fields")
 
+    equal(graph["layout"], documents, "top layout document")
     nets = named(graph["nets"], "top nets")
-    for name, kind, driver, consumer, layout in (
-        ("relay_wire", "wire", "u_named", "u_positional", net_layout),
-        ("relay_logic", "logic", "u_positional", "u_tail", None),
+    for name, kind, driver, consumer in (
+        ("relay_wire", "wire", "u_named", "u_positional"),
+        ("relay_logic", "logic", "u_positional", "u_tail"),
     ):
         row = nets[name]
         equal(row["data_type"], kind, f"{name} data type")
-        equal(row["layout"], layout, f"{name} layout")
+        equal(set(row), {"name", "data_type", "bit_width", "endpoints"}, f"{name} net fields")
         require(isinstance(row["endpoints"], list), f"{name} endpoints must be an array")
         actual = Counter((end["instance"], end["port"], end["role"]) for end in row["endpoints"])
         expected = Counter([(driver, "dout", "driver"), (consumer, "din", "consumer")])
         equal(actual, expected, f"{name} endpoints")
 
 
-def update_layouts(db, instance_json, net_json):
-    """Write a layout into every variant row of the named top objects.
+def set_layout_document(db, document_json):
+    """Store the opaque layout document of every published ``top`` variant.
 
-    Layouts are per parameter variant, so the write names each variant row of
-    the module instead of relying on a single-row subquery.
+    A layout is one whole-canvas document per module variant, keyed by the
+    variant's canonical parameters text and deliberately without a foreign key,
+    so a startup import neither reads, rewrites, nor prunes it.  The fixture
+    writes the row directly to prove the import leaves it alone.
     """
+    stored = json.loads(document_json)
+    require(isinstance(stored, dict),
+            f"the fixture layout document must be a JSON object: {document_json!r}")
     with closing(sqlite3.connect(db)) as conn, conn:
         variants = [row[0] for row in conn.execute(
             "SELECT parameters FROM modules WHERE name = 'top' ORDER BY parameters")]
-        require(variants, "top is not published, so it has no layout rows")
-        for table, entity, layout in (("instances", "u_named", instance_json),
-                                      ("nets", "relay_wire", net_json)):
-            for parameters in variants:
-                args = (entity, "top", parameters)
-                where = ("WHERE name = ? AND module_id = "
-                         "(SELECT id FROM modules WHERE name = ? AND parameters = ?)")
-                cursor = conn.execute(f"UPDATE {table} SET layout_json = ? {where}",
-                                      (layout, *args))
-                equal(cursor.rowcount, 1, f"{table}.{entity} layout row count of {parameters}")
-                equal(conn.execute(f"SELECT layout_json FROM {table} {where}", args).fetchone(),
-                      (layout,), f"{table}.{entity} stored layout of {parameters}")
+        require(variants, "top is not published, so it has no layout variant")
+        for parameters in variants:
+            conn.execute(
+                "INSERT INTO module_layouts(module_name,parameters,layout_json,updated_at) "
+                "VALUES('top', ?, ?, strftime('%s','now')) "
+                "ON CONFLICT(module_name,parameters) DO UPDATE "
+                "SET layout_json = excluded.layout_json",
+                (parameters, document_json))
+        equal(sorted(row[0] for row in conn.execute(
+            "SELECT parameters FROM module_layouts WHERE module_name = 'top'")), variants,
+              "every published top variant has a layout document row")
+        equal([row[0] for row in conn.execute(
+            "SELECT layout_json FROM module_layouts WHERE module_name = 'top' ORDER BY parameters")],
+              [document_json] * len(variants), "the stored top layout document text")
 
 
 def snapshot(db):
@@ -197,10 +220,10 @@ def tables(db):
             "SELECT name FROM sqlite_master WHERE type = 'table'")}
 
 
-VERSION_GUARD = "unsupported SQLite schema version: {version} (expected 6); delete the database and restart"
+VERSION_GUARD = "unsupported SQLite schema version: {version} (expected 7); delete the database and restart"
 GUARDED_TABLES = {"source_files", "modules", "instances", "nets", "module_ports",
                   "net_endpoints", "clock_domains", "functional_blocks", "block_accesses",
-                  "logic_blocks", "logic_block_members"}
+                  "logic_blocks", "logic_block_members", "module_layouts"}
 
 
 def check_version_guard(executable, cwd, manifest, version):
@@ -267,13 +290,12 @@ def test_startup_query(executable):
                 get(port, path, expected_status=404)
         require(db.is_file(), "initial import did not create the requested database")
 
-        instance_layout = {"x": 17, "y": 29}
-        net_layout = {"points": [[1, 2], [3, 4]]}
-        update_layouts(db, json.dumps(instance_layout), json.dumps(net_layout))
+        document = {"nodes": [{"id": "u_named", "at": [17, 29]}], "version": "one"}
+        set_layout_document(db, json.dumps(document))
         shifted_top = "// Added before the module on restart.\n" + TOP
         top.write_text(shifted_top, encoding="utf-8")
         with service(executable, cwd, manifest, db) as port:
-            check_graph(port, db, top, leaf, 1, instance_layout, net_layout)
+            check_graph(port, db, top, leaf, offset=1, documents=document)
 
         baseline = snapshot(db)
         top.write_text(shifted_top.replace("module top(", "module pending_update("), encoding="utf-8")
@@ -322,9 +344,11 @@ def test_startup_query(executable):
                     "retry retained the old u_tail connection")
 
         top.write_text(shifted_top, encoding="utf-8")
-        update_layouts(db, "{invalid", "[invalid")
+        # The document written before the failed imports is still served as a
+        # whole: the failed transactions rolled back and the later imports left
+        # module_layouts alone (it carries no foreign key to the analysis rows).
         with service(executable, cwd, manifest, db) as port:
-            check_graph(port, db, top, leaf, offset=1)
+            check_graph(port, db, top, leaf, offset=1, documents=document)
 
 
 VERSION_GUARD_SOURCE = """module guard(input logic din, output logic dout);
@@ -339,7 +363,7 @@ def test_version_guard(executable):
         (cwd / "guard.sv").write_text(VERSION_GUARD_SOURCE, encoding="utf-8")
         manifest = cwd / "guard.f"
         manifest.write_text("guard.sv\n", encoding="utf-8")
-        for version in (5, 99):
+        for version in (6, 99):
             check_version_guard(executable, cwd, manifest, version)
 
 

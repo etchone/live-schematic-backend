@@ -11,7 +11,9 @@ import shutil
 import sqlite3
 import subprocess
 import tempfile
+from urllib.parse import urlencode
 
+from test_logic_blocks import request
 from test_reparse import file_body, post
 from test_startup_query import check_source, equal, get, named, require, service
 
@@ -36,8 +38,11 @@ FIFO_PORTS = {
     "data_out": ("output", 32),
     "ready_out": ("input", 3),
 }
-NET_LAYOUT = {"points": [[5, 7], [19, 7]]}
-INSTANCE_LAYOUT = {"x": 25, "y": 30}
+# One opaque whole-canvas document per module variant.  The graph itself never
+# carries a layout now; these are written to module_layouts and read back
+# through the module and the dedicated layout endpoint.
+NET_LAYOUT = {"wires": [{"points": [[5, 7], [19, 7]]}]}
+INSTANCE_LAYOUT = {"nodes": [{"id": "data_reg", "at": [25, 30]}]}
 
 
 def load_graph(port, db, file, module, start, end):
@@ -91,7 +96,7 @@ def check_processes(graph, db, file, expected, offset=0):
     return {line - offset: block["name"] for line, block in by_start.items()}
 
 
-def check_aligner(port, db, file, lanes=8, offset=0, layout=None):
+def check_aligner(port, db, file, lanes=8, offset=0, document=None):
     graph = load_graph(port, db, file, "Aligner", 19 + offset, 62 + offset)
     nets = check_widths(
         graph,
@@ -99,7 +104,14 @@ def check_aligner(port, db, file, lanes=8, offset=0, layout=None):
          "valid_out": ("output", lanes), "data_out": ("output", 8 * lanes)},
         {"output_valid_map": lanes * lanes, "valid_count": None, "valid_idx": None},
     )
-    equal(nets["output_valid_map"]["layout"], layout, "Aligner output_valid_map layout")
+    equal(set(nets["output_valid_map"]), {"name", "data_type", "bit_width", "endpoints"},
+          "Aligner output_valid_map has no per-object layout")
+    equal(get(port, "/api/modules/Aligner")["layout"], document,
+          "Aligner layout document")
+    equal(request(port, "GET", "/api/modules/Aligner/layout")[0], 200,
+          "Aligner dedicated layout endpoint")
+    equal(request(port, "GET", "/api/modules/Aligner/layout")[1], document,
+          "Aligner dedicated layout document")
     equal(graph["instances"], [], "Aligner instances")
     return check_processes(graph, db, file, {
         36: (41, "always_comb", None, ("valid_count", "valid_in"), ("valid_count",)),
@@ -123,7 +135,7 @@ def check_fifo(port, db, file):
     })
 
 
-def check_handshake(port, db, project, offset=0, layout=None):
+def check_handshake(port, db, project, offset=0, document=None):
     file = project / SOURCES[2]
     graph = load_graph(port, db, file, "handshake_ff", 3 + offset, 37 + offset)
     instances = named(graph["instances"], "handshake_ff instances")
@@ -134,7 +146,10 @@ def check_handshake(port, db, project, offset=0, layout=None):
         check_source(row["source"], db, file, line + offset, line + offset, name)
         equal(get(port, f"/api/modules/handshake_ff/instances/{name}/source"), row["source"],
               f"{name} source endpoint")
-    equal(instances["data_reg"]["layout"], layout, "handshake_ff data_reg layout")
+    equal(set(instances["data_reg"]), {"name", "target", "parameters", "source"},
+          "handshake_ff data_reg has no per-object layout")
+    equal(get(port, "/api/modules/handshake_ff")["layout"], document,
+          "handshake_ff layout document")
     load_graph(port, db, project / SOURCES[3], "edff", 3, 19)
     load_graph(port, db, project / SOURCES[4], "cdffr", 3, 16)
 
@@ -151,51 +166,51 @@ def check_handshake(port, db, project, offset=0, layout=None):
 
 
 ALIGNER_DEFAULT = {"N": "8", "T": "logic[7:0]"}
+# The pinned handshake_ff source declares these parameters as its defaults.
+HANDSHAKE_JSON = '{"INIT":"1\'b0","T":"logic"}'
 
 
-def save_layouts(db):
-    """Write a layout into the module variants that exist before the reparse.
+def put_documents(port):
+    """Write the fixture document of each module variant through the REST API.
 
-    Layouts are per parameter variant, so a variant-agnostic fixture write has
-    to name every published variant row instead of letting a single-row
-    subquery pick one.  ``restore_layouts`` afterwards puts the same layout on
-    the variants the reparse created; see ``test_coralnpu_graph`` for why the
-    Aligner gains a variant with the new lane count.
+    A layout is one opaque document per (module name, parameters) variant, so
+    the write names a variant directly instead of a row of an analysed object.
     """
-    restore_layouts(db)
+    put_document(port, "Aligner", NET_LAYOUT)
+    put_document(port, "handshake_ff", INSTANCE_LAYOUT)
 
 
-def restore_layouts(db):
-    """Give every current row of the two objects the layout the fixture expects."""
-    with closing(sqlite3.connect(db)) as conn, conn:
-        for table, entity, module, layout in (
-            ("nets", "output_valid_map", "Aligner", NET_LAYOUT),
-            ("instances", "data_reg", "handshake_ff", INSTANCE_LAYOUT),
-        ):
-            count = conn.execute(f"""
-                UPDATE {table} SET layout_json = ?
-                WHERE name = ? AND module_id IN (SELECT id FROM modules WHERE name = ?)
-            """, (json.dumps(layout), entity, module)).rowcount
-            require(count >= 1, f"{module}.{entity} has no row to give a layout")
-            equal({row[0] for row in conn.execute(f"""
-                SELECT layout_json FROM {table}
-                WHERE name = ? AND module_id IN (SELECT id FROM modules WHERE name = ?)
-            """, (entity, module))}, {json.dumps(layout)},
-                  f"every {module}.{entity} row carries the layout")
+def put_document(port, module, document, parameters=None):
+    path = f"/api/modules/{module}/layout"
+    if parameters:
+        path += "?" + urlencode(parameters)
+    status, data = request(port, "PUT", path, json.dumps(document))
+    equal(status, 200, f"PUT {path} status ({data!r})")
+    equal(data, {"status": "ok"}, f"PUT {path} response body")
+    equal(request(port, "GET", path)[1], document, f"the {module} layout document reads back")
 
 
-def check_aligner_layouts(db):
-    """Every Aligner variant row of output_valid_map carries the fixture layout."""
+def read_documents(db):
+    """{(module, parameters): document} of the committed module_layouts table."""
+    with closing(sqlite3.connect(db.as_uri() + "?mode=ro", uri=True)) as conn:
+        return {(module, parameters): json.loads(text) for module, parameters, text in conn.execute(
+            "SELECT module_name, parameters, layout_json FROM module_layouts "
+            "ORDER BY module_name, parameters")}
+
+
+def check_aligner_documents(db):
+    """The Aligner variant that exists keeps its document, and only that one."""
     with closing(sqlite3.connect(db.as_uri() + "?mode=ro", uri=True)) as conn:
         equal([row[0] for row in conn.execute(
             "SELECT parameters FROM modules WHERE name = 'Aligner' ORDER BY parameters")],
               ['{"N":"4","T":"logic[7:0]"}'],
               "the lane-count change leaves exactly the re-elaborated Aligner variant")
-        equal(conn.execute("""
-            SELECT m.parameters, n.name, n.layout_json FROM nets n JOIN modules m ON m.id = n.module_id
-            WHERE m.name = 'Aligner' AND n.name = 'output_valid_map'
-        """).fetchall(), [('{"N":"4","T":"logic[7:0]"}', "output_valid_map", json.dumps(NET_LAYOUT))],
-              "the Aligner variant keeps its own output_valid_map layout")
+    # The retired N=8 variant keeps its document row; the live N=4 variant has
+    # its own. No document was copied between them: each is keyed by variant.
+    equal(read_documents(db), {("Aligner", '{"N":"4","T":"logic[7:0]"}'): NET_LAYOUT,
+                               ("Aligner", '{"N":"8","T":"logic[7:0]"}'): NET_LAYOUT,
+                               ("handshake_ff", HANDSHAKE_JSON): INSTANCE_LAYOUT},
+          "every module variant keeps exactly its own document, keyed by variant")
 
 
 def test_coralnpu_graph(executable, coral_root):
@@ -214,7 +229,10 @@ def test_coralnpu_graph(executable, coral_root):
             block_names = check_aligner(port, db, aligner)
             check_fifo(port, db, fifo)
             check_handshake(port, db, project)
-            save_layouts(db)
+            put_documents(port)
+            equal(read_documents(db), {("Aligner", '{"N":"8","T":"logic[7:0]"}'): NET_LAYOUT,
+                                       ("handshake_ff", HANDSHAKE_JSON): INSTANCE_LAYOUT},
+                  "the two documents before the reparse")
 
             handshake.write_text("// Move the instance line ranges without changing the RTL.\n"
                                  + handshake.read_text(encoding="utf-8"), encoding="utf-8")
@@ -223,32 +241,33 @@ def test_coralnpu_graph(executable, coral_root):
             require(changed != source, "Aligner fixture contains the pinned default lane count")
             aligner.write_text("// Shift source ranges.\n" + changed, encoding="utf-8")
 
-            # The new lane count retires the N=8 Aligner variant, so its rows and
-            # layouts go with it (contract item 2).  Layouts are per variant and
-            # never copied, so the newly published N=4 variant starts without
-            # one; the fixture gives it its own copy because this test is about
-            # graph identity, not layout propagation (test_layout_api and
-            # test_parameter_variants cover the independence itself).
+            # The new lane count retires the N=8 Aligner variant.  Its layout
+            # document is keyed by variant and carries no foreign key, so it
+            # stays in module_layouts untouched: the document survives the
+            # variant it described.  The newly published N=4 variant has no
+            # document of its own, so it reads null (test_module_layouts covers
+            # the full restore path).
             post(port, "/api/reparse/file", file_body(SOURCES[0].as_posix()))
-            with closing(sqlite3.connect(db.as_uri() + "?mode=ro", uri=True)) as conn:
-                equal(conn.execute("""
-                    SELECT m.parameters, n.layout_json FROM nets n
-                    JOIN modules m ON m.id = n.module_id
-                    WHERE m.name = 'Aligner' AND n.name = 'output_valid_map'
-                    ORDER BY m.parameters
-                """).fetchall(), [('{"N":"4","T":"logic[7:0]"}', None)],
-                      "the retired Aligner variant took its layout, the new one has none")
-            restore_layouts(db)
-            check_aligner_layouts(db)
-            equal(check_aligner(port, db, aligner, lanes=4, offset=1, layout=NET_LAYOUT),
+            equal(read_documents(db), {("Aligner", '{"N":"8","T":"logic[7:0]"}'): NET_LAYOUT,
+                                       ("handshake_ff", HANDSHAKE_JSON): INSTANCE_LAYOUT},
+                  "the retired Aligner variant keeps its document row verbatim")
+            equal(request(port, "GET", "/api/modules/Aligner/layout")[1], None,
+                  "the re-elaborated N=4 Aligner variant starts without a document")
+            put_document(port, "Aligner", NET_LAYOUT, {"N": "4", "T": "logic[7:0]"})
+            check_aligner_documents(db)
+            equal(check_aligner(port, db, aligner, lanes=4, offset=1, document=NET_LAYOUT),
                   block_names, "Aligner process identifiers across the reparse")
             check_fifo(port, db, fifo)
-            check_handshake(port, db, project, layout=INSTANCE_LAYOUT)
+            check_handshake(port, db, project, document=INSTANCE_LAYOUT)
 
             post(port, "/api/reparse/file", file_body(handshake))
-            check_handshake(port, db, project, offset=1, layout=INSTANCE_LAYOUT)
-            check_aligner_layouts(db)
-            check_aligner(port, db, aligner, lanes=4, offset=1, layout=NET_LAYOUT)
+            check_handshake(port, db, project, offset=1, document=INSTANCE_LAYOUT)
+            check_aligner_documents(db)
+            check_aligner(port, db, aligner, lanes=4, offset=1, document=NET_LAYOUT)
+            equal(read_documents(db), {("Aligner", '{"N":"4","T":"logic[7:0]"}'): NET_LAYOUT,
+                                       ("Aligner", '{"N":"8","T":"logic[7:0]"}'): NET_LAYOUT,
+                                       ("handshake_ff", HANDSHAKE_JSON): INSTANCE_LAYOUT},
+                  "the second reparse leaves every document row unchanged")
 
 
 def main():

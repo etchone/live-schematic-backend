@@ -12,7 +12,8 @@ from pathlib import Path
 import sqlite3
 import tempfile
 
-from test_startup_query import check_source, equal, get, named, require, service, snapshot, update_layouts
+from test_startup_query import (check_source, equal, get, named, require, service,
+                                set_layout_document, snapshot)
 
 
 LEAF = """module leaf(input wire din, output wire dout);
@@ -64,8 +65,10 @@ endmodule
 GRAPH = "/api/modules/"
 FILE_REPARSE = "/api/reparse/file"
 FULL_REPARSE = "/api/reparse"
-INSTANCE_LAYOUT = {"x": 17, "y": 29}
-NET_LAYOUT = {"points": [[1, 2], [3, 4]]}
+# One opaque whole-canvas document per module variant; a reparse never rewrites it.
+LAYOUT_DOCUMENT = {"nodes": [{"id": "u_named", "at": [17, 29]}],
+                   "wires": [{"points": [[1, 2], [3, 4]]}]}
+LAYOUT_JSON = json.dumps(LAYOUT_DOCUMENT)
 NORMAL = {"din": "input", "dout": "output"}
 REVERSED = {"din": "output", "dout": "input"}
 
@@ -111,11 +114,12 @@ def check_top(port, db, top, lines, instance_lines, directions, other_input="rel
         equal(row["target"], "leaf", f"{name} keeps the source target name")
         check_source(row["source"], db, top, *instance_lines[name], f"{name} source")
         equal(get(port, GRAPH + f"top/instances/{name}/source"), row["source"], f"{name} /source response")
-        equal(row["layout"], INSTANCE_LAYOUT if name == "u_named" else None, f"{name} layout")
+        equal(set(row), {"name", "target", "parameters", "source"},
+              f"{name} instance fields without a layout")
 
     nets = named(graph["nets"], "top nets")
     equal(set(nets), {"stimulus", "relay_wire", "result"}, "top net names")
-    equal(nets["relay_wire"]["layout"], NET_LAYOUT, "top relay_wire layout")
+    equal(graph["layout"], LAYOUT_DOCUMENT, "top layout document survives the reparse")
     expected = {name: Counter() for name in nets}
     if directions:
         for name in instances:
@@ -149,7 +153,9 @@ def check_single_and_full(port, cwd, db, leaf, top):
     new_instances = {"u_named": (4, 7), "u_new": (8, 8)}
     full_instances = {"u_named": (5, 8), "u_new": (9, 9)}
     original_mtimes = mtimes(db)
-    update_layouts(db, json.dumps(INSTANCE_LAYOUT), json.dumps(NET_LAYOUT))
+    set_layout_document(db, LAYOUT_JSON)
+    equal(get(port, GRAPH + "top")["layout"], LAYOUT_DOCUMENT,
+          "the written top layout document reads back")
     check_leaf(port, db, leaf, NORMAL, (1, 2))
     check_top(port, db, top, (1, 5), old_instances, NORMAL)
     get(port, GRAPH + "retired")

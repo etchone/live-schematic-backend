@@ -17,6 +17,7 @@ from pathlib import Path
 import re
 import sqlite3
 import tempfile
+from http.client import HTTPConnection
 from urllib.parse import quote
 
 from test_reparse import advance_mtime, file_body, post
@@ -69,28 +70,24 @@ require(TOP_REDUCED != TOP, "the reduced fixture must shrink the g loop bound")
 GRAPH = "/api/modules/"
 FILE_REPARSE = "/api/reparse/file"
 FULL_REPARSE = "/api/reparse"
-G_INSTANCE_LAYOUT = {"x": 1, "y": 2}
-G_NET_LAYOUT = {"points": [[1, 2], [3, 4]]}
-NESTED_LAYOUT = {"x": 5, "y": 6}
-ARRAY_LAYOUT = {"x": 7, "y": 8}
-CLOCK_LAYOUT = {"points": [[9, 10]]}
 NESTED_NAMES = {f"outer[{k}].inner[{n}].nested" for k in (0, 1) for n in (0, 1)}
 UNNAMED = re.compile(r"(genblk\d+)\[([01])\]\.w")
 SCHEMA_TABLES = {
     "source_files", "modules", "instances", "nets", "module_ports", "net_endpoints",
     "clock_domains", "functional_blocks", "block_accesses",
-    "logic_blocks", "logic_block_members",
+    "logic_blocks", "logic_block_members", "module_layouts",
 }
 SCHEMA_COLUMNS = {
     "modules": {"id", "name", "parameters", "is_default", "file_id", "start_line", "end_line"},
     "instances": {"id", "module_id", "name", "kind", "parent_instance_id", "target_module_name",
-                  "target_module_id", "file_id", "start_line", "end_line", "layout_json",
+                  "target_module_id", "file_id", "start_line", "end_line",
                   "target_parameters"},
-    "nets": {"id", "module_id", "name", "data_type", "layout_json", "bit_width"},
+    "nets": {"id", "module_id", "name", "data_type", "bit_width"},
     "functional_blocks": {"id", "module_id", "name", "kind", "file_id", "start_line", "end_line",
                           "domain_id"},
     "clock_domains": {"id", "module_id", "clock", "edge", "reset", "reset_edge"},
-    "logic_blocks": {"id", "module_id", "name", "layout_json"},
+    "logic_blocks": {"id", "module_id", "name"},
+    "module_layouts": {"module_name", "parameters", "layout_json", "updated_at"},
 }
 
 
@@ -129,7 +126,7 @@ def source_key(location):
 
 
 def check_schema(db):
-    expect_version(db, 6)
+    expect_version(db, 7)
     with closing(sqlite3.connect(db.as_uri() + "?mode=ro", uri=True)) as conn:
         tables = {row[0] for row in conn.execute(
             "SELECT name FROM sqlite_master WHERE type = 'table'")}
@@ -222,8 +219,9 @@ def check_nets(graph, g_iterations):
     for name in sorted(generated):
         equal(nets[name]["bit_width"], 1, f"{name} bit width")
         equal(nets[name]["data_type"], "logic", f"{name} data type")
-        require(nets[name]["layout"] is None or isinstance(nets[name]["layout"], dict),
-                f"{name} layout shape")
+        # A layout is a whole-module document now, so a net carries none.
+        equal(set(nets[name]), {"name", "data_type", "bit_width", "endpoints"},
+              f"{name} net fields")
     return nets
 
 
@@ -339,51 +337,67 @@ def check_database_rows(db, module, graph):
         equal(len(stored), len(graph_names), f"{module} {table} row count")
 
 
-def set_layout(db, table, name, module, layout):
-    """Write a layout into every parameter variant of ``module``.
+# One opaque whole-canvas document per module variant.  Reparses neither read
+# nor rewrite module_layouts, so the document must survive both of them.
+TOP_DOCUMENT = {"nodes": [{"id": "g[0].u", "at": [1, 2]},
+                          {"id": "outer[1].inner[1].nested", "at": [5, 6]}],
+                "wires": [{"points": [[9, 10]]}],
+                "note": "hierarchical names are just text"}
 
-    Layouts are per variant now, so a variant-agnostic fixture write has to
-    name every variant row instead of letting a single-row subquery pick one.
-    """
+
+def set_document(db, module, document):
+    """Store the document of every published variant of ``module`` directly."""
+    stored = json.dumps(document)
     with closing(sqlite3.connect(db)) as conn, conn:
         variants = [row[0] for row in conn.execute(
             "SELECT parameters FROM modules WHERE name = ? ORDER BY parameters", (module,))]
-        require(variants, f"{module} is not published, so {table}.{name} cannot be laid out")
+        require(variants, f"{module} is not published, so it has no layout variant")
         for parameters in variants:
-            equal(conn.execute(
-                f"UPDATE {table} SET layout_json = ? WHERE name = ? AND module_id = "
-                "(SELECT id FROM modules WHERE name = ? AND parameters = ?)",
-                (json.dumps(layout), name, module, parameters)).rowcount, 1,
-                f"{table}.{name} layout update of {module} {parameters}")
+            conn.execute(
+                "INSERT INTO module_layouts(module_name,parameters,layout_json,updated_at) "
+                "VALUES(?, ?, ?, strftime('%s','now')) "
+                "ON CONFLICT(module_name,parameters) DO UPDATE "
+                "SET layout_json = excluded.layout_json",
+                (module, parameters, stored))
+        equal([(row[0], row[1]) for row in conn.execute(
+            "SELECT parameters, layout_json FROM module_layouts "
+            "WHERE module_name = ? ORDER BY parameters", (module,))],
+              [(parameters, stored) for parameters in variants],
+              f"every {module} variant carries the fixture document")
 
 
-def stored_layouts(db, table, module):
-    rows = query(db, f"""
-        SELECT m.is_default, t.name, t.layout_json FROM {table} t JOIN modules m ON m.id = t.module_id
-        WHERE m.name = ? AND t.layout_json IS NOT NULL
-    """, (module,))
-    # Only the default variant's rows are reported: the caller compares the
-    # REST graph, which is always read through the default variant, so other
-    # variants' layouts must not appear here.
-    rows = [row for row in rows if row[0] == 1]
-    names = [name for _, name, _ in rows]
-    equal(len(names), len(set(names)), f"{module} {table} layout rows are unique")
-    return {name: json.loads(text) for _, name, text in rows}
+def stored_documents(db):
+    """{(module, parameters): document} of the whole module_layouts table."""
+    return {(module, parameters): json.loads(text) for module, parameters, text in query(
+        db, "SELECT module_name, parameters, layout_json FROM module_layouts "
+            "ORDER BY module_name, parameters")}
 
 
-def check_layouts(port, db, expected_instances, expected_nets, context):
+def check_document(port, db, document, context):
     graph = get(port, graph_url("top"))
-    instances = named(graph["instances"], "top instances")
-    nets = named(graph["nets"], "top nets")
-    equal({name: row["layout"] for name, row in instances.items() if row["layout"] is not None},
-          expected_instances, f"{context} instance layouts")
-    equal({name: row["layout"] for name, row in nets.items() if row["layout"] is not None},
-          expected_nets, f"{context} net layouts")
-    equal(stored_layouts(db, "instances", "top"), expected_instances,
-          f"{context} stored instance layouts")
-    equal(stored_layouts(db, "nets", "top"), expected_nets,
-          f"{context} stored net layouts")
+    equal(graph["layout"], document, f"{context}: the top layout document")
+    equal(read_document(port, "top"), document,
+          f"{context}: the top document through the dedicated endpoint")
+    equal(stored_documents(db), {("top", "{}"): document},
+          f"{context}: the stored top document, keyed by variant")
     return graph
+
+
+def make_request(port, method, path, body=None):
+    """Issue one REST call; returns (status, decoded body)."""
+    with closing(HTTPConnection("127.0.0.1", port, timeout=5)) as conn:
+        payload = None if body is None else json.dumps(body)
+        headers = {} if payload is None else {"Content-Type": "application/json"}
+        conn.request(method, path, body=payload, headers=headers)
+        response = conn.getresponse()
+        raw = response.read()
+        status = response.status
+    require(raw, f"{method} {path} returned an empty body")
+    return status, json.loads(raw)
+
+
+def read_document(port, module):
+    return make_request(port, "GET", f"{GRAPH}{module}/layout")[1]
 
 
 def expect_missing_instance(port, db, name):
@@ -442,15 +456,17 @@ def check_initial(port, db, top_source, leaf_source, plain_source):
     return unnamed
 
 
-def check_reparse(port, db, top_source, instance_layouts, net_layouts):
-    # A full reparse republishes every elaborated object and keeps its layout.
+def check_reparse(port, db, top_source, document):
+    # A full reparse republishes every elaborated object.  The layout document is
+    # keyed by module variant and carries no foreign key, so it is not part of
+    # the analysis and must come through both reparses unchanged.
     post(port, FULL_REPARSE)
-    check_layouts(port, db, instance_layouts, net_layouts, "full reparse")
+    check_document(port, db, document, "full reparse")
 
-    # Shrinking the loop bound retires only that iteration's objects and layout.
+    # Shrinking the loop bound retires only that iteration's objects.
     advance_mtime(top_source, TOP_REDUCED)
     post(port, FILE_REPARSE, file_body(top_source.name))
-    graph = check_layouts(port, db, instance_layouts, net_layouts, "single-file reparse")
+    graph = check_document(port, db, document, "single-file reparse")
     instances = named(graph["instances"], "top instances")
     nets = named(graph["nets"], "top nets")
     matched = unnamed_instances(set(instances))
@@ -492,24 +508,16 @@ def test_generate_hierarchy(executable):
         with service(executable, cwd, manifest, db) as port:
             unnamed = check_initial(port, db, top_source, leaf_source, plain_source)
             base = next(iter(unnamed.values()))
-            instance_layouts = {
-                "g[0].u": G_INSTANCE_LAYOUT,
-                f"{base}[1].w": ARRAY_LAYOUT,
-                "outer[1].inner[1].nested": NESTED_LAYOUT,
-                "arr[0]": ARRAY_LAYOUT,
-            }
-            net_layouts = {"g[0].tmp": G_NET_LAYOUT, "d[0].clk_g": CLOCK_LAYOUT}
-            for name, layout in instance_layouts.items():
-                require(name in named(get(port, graph_url("top"))["instances"], "instances"),
-                        f"layout fixture instance {name!r} is published")
-                set_layout(db, "instances", name, "top", layout)
-            for name, layout in net_layouts.items():
-                set_layout(db, "nets", name, "top", layout)
-            check_layouts(port, db, instance_layouts, net_layouts, "fresh import")
+            # The document names hierarchical instances as plain text: the
+            # backend must not interpret them or tie them to analysed rows.
+            require("g[0].u" in named(get(port, graph_url("top"))["instances"], "instances"),
+                    "the document fixture names a published instance")
+            set_document(db, "top", TOP_DOCUMENT)
+            check_document(port, db, TOP_DOCUMENT, "fresh import")
 
             for name in ("g[2].u", "outer[2].inner[0].nested", f"{base}[2].w", "missing"):
                 expect_missing_instance(port, db, name)
-            reduced = check_reparse(port, db, top_source, instance_layouts, net_layouts)
+            reduced = check_reparse(port, db, top_source, TOP_DOCUMENT)
             equal(set(reduced), set(unnamed), "unnamed generate names are stable")
         check_schema(db)
         require(db.is_file(), "generate hierarchy queries did not create the database")

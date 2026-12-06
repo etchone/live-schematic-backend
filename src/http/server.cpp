@@ -62,13 +62,27 @@ Rest::Route::Result error_response(Http::ResponseWriter& response, const std::ex
     return respond(response, Http::Code::Internal_Server_Error, {{"error", fallback}});
 }
 
+// A route answer is either the body to send or the "not found" signal. The
+// signal is not json null: a null body is a legitimate answer, e.g. a module
+// variant that has no layout document yet.
+struct Answer {
+    bool found = true;
+    json body = nullptr;
+};
+
+// The shared query route turns "not found" into a 404 with a fixed body, like
+// every other module query. These are named functions so that a null document
+// cannot be confused with the not-found signal.
+Answer found(json body) { return {.found = true, .body = std::move(body)}; }
+Answer missing() { return {.found = false, .body = nullptr}; }
+
 template <class Query>
 auto get_route(Query query) {
     return [query](const Rest::Request& request, Http::ResponseWriter response) {
         try {
-            const auto result = query(request);
-            if (result.is_null()) return respond(response, Http::Code::Not_Found, {{"error", "not found"}});
-            return respond(response, Http::Code::Ok, result);
+            const auto answer = query(request);
+            if (!answer.found) return respond(response, Http::Code::Not_Found, {{"error", "not found"}});
+            return respond(response, Http::Code::Ok, answer.body);
         } catch (const std::exception& error) {
             return error_response(response, error, "query failed");
         }
@@ -126,22 +140,25 @@ Rest::Route::Result reparse_error(Http::ResponseWriter& response, const std::exc
 void serve(ProjectService& service, std::uint16_t port) {
     Rest::Router router;
     Rest::Routes::Get(router, "/api/modules/:name", get_route([&service](const Rest::Request& request) {
-        return service.module(request.param(":name").as<std::string>(), query_parameters(request));
+        auto graph = service.module(request.param(":name").as<std::string>(), query_parameters(request));
+        return graph.is_null() ? missing() : found(std::move(graph));
     }));
     Rest::Routes::Get(router, "/api/modules/:name/source", get_route([&service](const Rest::Request& request) {
-        return service.module_source(request.param(":name").as<std::string>());
+        auto source = service.module_source(request.param(":name").as<std::string>());
+        return source.is_null() ? missing() : found(std::move(source));
     }));
     Rest::Routes::Get(router, "/api/modules/:name/instances/:instance/source", get_route([&service](const Rest::Request& request) {
         // Hierarchical names carry array indexes such as g%5B0%5D.u.
-        return service.instance_source(request.param(":name").as<std::string>(),
-                                       url_decode(request.param(":instance").as<std::string>()));
+        auto source = service.instance_source(request.param(":name").as<std::string>(),
+                                              url_decode(request.param(":instance").as<std::string>()));
+        return source.is_null() ? missing() : found(std::move(source));
     }));
-    Rest::Routes::Get(router, "/api/modules/:name/logic-blocks", get_route([&service](const Rest::Request& request) -> json {
+    Rest::Routes::Get(router, "/api/modules/:name/logic-blocks", get_route([&service](const Rest::Request& request) {
         // A null list means the module variant is unknown; the shared route
         // wrapper turns that into 404 like the other module queries.
         auto blocks = service.logic_blocks(request.param(":name").as<std::string>(), query_parameters(request));
-        if (blocks.is_null()) return nullptr;
-        return json{{"logic_blocks", std::move(blocks)}};
+        if (blocks.is_null()) return missing();
+        return found(json{{"logic_blocks", std::move(blocks)}});
     }));
     Rest::Routes::Post(router, "/api/modules/:name/logic-blocks",
                        [&service](const Rest::Request& request, Http::ResponseWriter response) {
@@ -173,12 +190,25 @@ void serve(ProjectService& service, std::uint16_t port) {
             return nullptr;
         });
     });
+    Rest::Routes::Get(router, "/api/modules/:name/layout", get_route([&service](const Rest::Request& request) {
+        // A variant without a document is a normal state and answers 200 with a
+        // null body, which is why the route result distinguishes "not found"
+        // from a null body. An unknown module or variant is reported by the
+        // service as a RequestError, i.e. a 404.
+        return found(service.get_layout(request.param(":name").as<std::string>(), query_parameters(request)));
+    }));
     Rest::Routes::Put(router, "/api/modules/:name/layout",
                       [&service](const Rest::Request& request, Http::ResponseWriter response) {
-        return write_route(response, request, Http::Code::Ok, [&](const json& body) -> json {
-            service.write_layout(request.param(":name").as<std::string>(), query_parameters(request), body);
-            return nullptr;
-        });
+        // The body is the document itself, so any JSON value is parsed and the
+        // null-versus-object decision belongs to the service. This route cannot
+        // use write_route, which insists on an object body.
+        try {
+            const auto body = json::parse(request.body(), nullptr, false);
+            service.put_layout(request.param(":name").as<std::string>(), query_parameters(request), body);
+            return respond(response, Http::Code::Ok, {{"status", "ok"}});
+        } catch (const std::exception& error) {
+            return error_response(response, error, "request failed");
+        }
     });
     Rest::Routes::Post(router, "/api/reparse", [&service](const Rest::Request& request, Http::ResponseWriter response) {
         if (!request.body().empty()) {

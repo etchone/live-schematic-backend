@@ -7,13 +7,15 @@ from contextlib import closing
 from http.client import HTTPConnection
 import json
 from pathlib import Path
+import re
 import sqlite3
 import tempfile
 from urllib.parse import quote, urlencode
 
+from test_logic_blocks import request
 from test_reparse import advance_mtime, file_body, post
 from test_signal_analysis import expect_version
-from test_startup_query import equal, get, named, require, service, snapshot
+from test_startup_query import equal, get, named, raw_get, require, service, snapshot
 
 
 LEAF = """module leaf #(
@@ -120,7 +122,7 @@ def check_module(graph, name, parameters, widths, context):
 
 
 def check_schema(db):
-    expect_version(db, 6)
+    expect_version(db, 7)
     with closing(sqlite3.connect(db.as_uri() + "?mode=ro", uri=True)) as conn:
         for table, column, kind in (
             ("modules", "parameters", "TEXT"),
@@ -284,35 +286,73 @@ def check_initial(port, db):
     expect_failure(port, module_url("leaf", T="logic[7:0]"), 400, db, "ambiguous type mapping")
 
 
-def set_layout(db, table, entity, module, layout, default_only=False):
-    where = "name = ? AND module_id = (SELECT id FROM modules WHERE name = ?"
-    if default_only:
-        where += " AND is_default = 1"
-    where += ")"
-    with closing(sqlite3.connect(db)) as conn, conn:
-        count = conn.execute(f"UPDATE {table} SET layout_json = ? WHERE {where}",
-                             (json.dumps(layout), entity, module)).rowcount
-        equal(count, 1, f"updated {table}.{entity} layout rows")
+LAYOUT_PATH = "/layout"
 
 
-def set_variant_layout(db, table, entity, module, parameters, layout):
-    """Write one layout row of exactly one (module name, parameter mapping) variant."""
+def layout_document_url(name, parameters=None):
+    """The dedicated layout endpoint of one variant; the query comes last."""
+    url_text = "/api/modules/" + quote(name, safe="") + LAYOUT_PATH
+    if parameters:
+        url_text += "?" + urlencode(parameters)
+    return url_text
+
+
+def set_variant_document(db, module, parameters, document, table="module_layouts"):
+    """Store one variant's layout document directly in the fixture database.
+
+    A layout is one opaque document per (module name, parameters) variant.  The
+    write bypasses REST only to reach states the API alone cannot create; the
+    document text is stored verbatim.
+    """
+    stored = json.dumps(document)
     with closing(sqlite3.connect(db)) as conn, conn:
-        rows = conn.execute("SELECT id FROM modules WHERE name = ? AND parameters = ?",
+        rows = conn.execute("SELECT parameters FROM modules WHERE name = ? AND parameters = ?",
                             (module, parameters)).fetchall()
         equal(len(rows), 1, f"{module} publishes exactly one {parameters} variant")
-        count = conn.execute(f"UPDATE {table} SET layout_json = ? WHERE name = ? AND module_id = ?",
-                             (json.dumps(layout), entity, rows[0][0])).rowcount
-        equal(count, 1, f"updated {table}.{entity} layout of {module} {parameters}")
+        conn.execute(
+            "INSERT INTO module_layouts(module_name,parameters,layout_json,updated_at) "
+            "VALUES(?, ?, ?, strftime('%s','now')) "
+            "ON CONFLICT(module_name,parameters) DO UPDATE "
+            "SET layout_json = excluded.layout_json",
+            (module, parameters, stored))
+        equal(conn.execute("SELECT layout_json FROM module_layouts "
+                           "WHERE module_name = ? AND parameters = ?",
+                           (module, parameters)).fetchone(), (stored,),
+              f"the stored {module} {parameters} layout document")
 
 
-def variant_layouts(db, table, module, entity):
-    """{parameter text: stored layout} of one object across every module variant."""
-    rows = query(db, f"""
-        SELECT m.parameters, t.layout_json FROM {table} t JOIN modules m ON m.id = t.module_id
-        WHERE m.name = ? AND t.name = ? ORDER BY m.parameters
-    """, (module, entity))
-    return {parameters: None if text is None else json.loads(text) for parameters, text in rows}
+def variant_documents(db, module):
+    """{parameter text: document} of every stored variant document of ``module``."""
+    rows = query(db, "SELECT parameters, layout_json FROM module_layouts "
+                     "WHERE module_name = ? ORDER BY parameters", (module,))
+    return {parameters: json.loads(text) for parameters, text in rows}
+
+
+def context_widths(graph, context):
+    """Net din, dout, tin, tout widths the fixture expects for this variant.
+
+    ``D`` is derived from ``W`` and ``T`` is a type parameter, so the two typed
+    nets take the width of their type text rather than a fixed number.
+    """
+    width = graph["parameters"]["W"]
+    depth = graph["parameters"]["D"]
+    typed = re.fullmatch(r"logic\[(\d+):0\]", graph["parameters"]["T"])
+    require(typed is not None, f"{context}: unexpected T parameter text")
+    bits = int(typed.group(1)) + 1
+    return [int(width), int(depth), bits, bits]
+
+
+def check_document(port, parameters, document, context):
+    """Read one leaf variant's document through both read paths."""
+    graph = get(port, module_url("leaf", **parameters))
+    equal(graph["parameters"], parameters, f"{context} parameters")
+    equal(graph["layout"], document, f"{context} leaf layout document")
+    equal(raw_get(port, layout_document_url("leaf", parameters)), (200, document),
+          f"{context} leaf layout endpoint document")
+    nets = named(graph["nets"], f"{context} nets")
+    equal(sorted(nets), ["din", "dout", "tin", "tout"], f"{context} net names")
+    equal([net["bit_width"] for _, net in sorted(nets.items())],
+          context_widths(graph, context), f"{context} net widths")
 
 
 def assert_variant_parameters(port, db):
@@ -325,92 +365,65 @@ def assert_variant_parameters(port, db):
           "the layout fixture publishes the three leaf variants")
 
 
-def check_layout(port, parameters, net_layout, context):
-    graph = get(port, module_url("leaf", **parameters))
-    equal(graph["parameters"], parameters, f"{context} parameters")
-    nets = named(graph["nets"], f"{context} nets")
-    equal(sorted(nets), ["din", "dout", "tin", "tout"], f"{context} net names")
-    equal(nets["din"]["layout"], net_layout, f"{context} din layout")
-    equal(nets["dout"]["layout"], None, f"{context} dout layout")
-
-
 def check_layouts(port, db):
-    """Layouts belong to one parameter variant and never leak into another."""
+    """Layout documents belong to one parameter variant and never leak."""
     # Every assertion below reads the same three leaf variants by name, so
     # prove first that they exist exactly as the fixture constants describe.
     assert_variant_parameters(port, db)
-    # Both writes happen inside one publish, exactly as the old test did: the
-    # first layout is written into the default variant only, while the other
-    # variants' rows of the same names stay NULL.
-    set_layout(db, "nets", "din", "leaf", NET_LAYOUT, default_only=True)
-    set_layout(db, "instances", "u_default", "top", INSTANCE_LAYOUT)
+    # The factory database starts without any document; nothing is drawn yet.
+    equal(variant_documents(db, "leaf"), {}, "no leaf variant has a document yet")
+    equal(variant_documents(db, "top"), {}, "no top variant has a document yet")
+    for parameters in (DEFAULT_PARAMETERS, NARROW_PARAMETERS, TYPED_PARAMETERS):
+        equal(raw_get(port, layout_document_url("leaf", parameters)),
+          (200, None), f"the {parameters} variant reads null, not 404")
+    # A full reparse of an empty layout table keeps it empty.
     post(port, FULL_REPARSE)
-    check_layout(port, DEFAULT_PARAMETERS, NET_LAYOUT, "default layout")
-    check_layout(port, NARROW_PARAMETERS, None, "narrow layout")
-    check_layout(port, TYPED_PARAMETERS, None, "typed layout")
-    equal(variant_layouts(db, "nets", "leaf", "din"), {
-        DEFAULT_JSON: NET_LAYOUT, NARROW_JSON: None, TYPED_JSON: None,
-    }, "only the default variant net row carries a layout after the reparse")
-    equal(query(db, """
-        SELECT m.parameters, n.layout_json FROM nets n JOIN modules m ON m.id = n.module_id
-        WHERE m.name = 'leaf' AND n.name = 'din' ORDER BY m.parameters
-    """), [(TYPED_JSON, None), (DEFAULT_JSON, json.dumps(NET_LAYOUT)), (NARROW_JSON, None)],
-          "the stored din layout text of every variant after the reparse")
-    top = get(port, module_url("top"))
-    equal(named(top["instances"], "top instances")["u_default"]["layout"], INSTANCE_LAYOUT,
-          "top instance layout after reparse")
+    equal(variant_documents(db, "leaf"), {}, "a reparse creates no document")
 
-    # The core assertion of this node: a second variant keeps its own layout.
-    set_variant_layout(db, "nets", "din", "leaf", NARROW_JSON, NARROW_NET_LAYOUT)
-    set_variant_layout(db, "instances", "u_typed", "top", "{}", TYPED_INSTANCE_LAYOUT)
-    set_variant_layout(db, "nets", "tout", "leaf", TYPED_JSON, TYPED_NET_LAYOUT)
-    equal(variant_layouts(db, "nets", "leaf", "din"), {
-        DEFAULT_JSON: NET_LAYOUT, NARROW_JSON: NARROW_NET_LAYOUT, TYPED_JSON: None,
-    }, "net din holds a different layout in the default and the narrow variant")
-    equal(query(db, """
-        SELECT m.parameters, n.layout_json FROM nets n JOIN modules m ON m.id = n.module_id
-        WHERE m.name = 'leaf' AND n.name = 'din' ORDER BY m.parameters
-    """), [(TYPED_JSON, None), (DEFAULT_JSON, json.dumps(NET_LAYOUT)),
-           (NARROW_JSON, json.dumps(NARROW_NET_LAYOUT))],
-          "the stored din layout text of every variant before the reparse")
-    check_layout(port, DEFAULT_PARAMETERS, NET_LAYOUT, "default layout before the reparse")
-    check_layout(port, NARROW_PARAMETERS, NARROW_NET_LAYOUT, "narrow layout before the reparse")
-    check_layout(port, TYPED_PARAMETERS, None, "typed din layout before the reparse")
-    typed = named(get(port, module_url("leaf", **TYPED_PARAMETERS))["nets"], "typed nets")
-    equal(typed["tout"]["layout"], TYPED_NET_LAYOUT, "typed tout layout before the reparse")
-    equal(variant_layouts(db, "nets", "leaf", "tout"), {
-        DEFAULT_JSON: None, NARROW_JSON: None, TYPED_JSON: TYPED_NET_LAYOUT,
-    }, "net tout holds a layout only in the typed variant before the reparse")
-    equal(named(get(port, module_url("top"))["instances"], "top instances")["u_typed"]["layout"],
-          TYPED_INSTANCE_LAYOUT, "typed instance layout before the reparse")
+    # The core assertion of this node: each variant keeps its own document.
+    # Three variants of the same module get three different documents.
+    set_variant_document(db, "leaf", DEFAULT_JSON, NET_LAYOUT)
+    set_variant_document(db, "leaf", NARROW_JSON, NARROW_NET_LAYOUT)
+    set_variant_document(db, "leaf", TYPED_JSON, TYPED_NET_LAYOUT)
+    set_variant_document(db, "top", "{}", INSTANCE_LAYOUT)
+    expected = {DEFAULT_JSON: NET_LAYOUT, NARROW_JSON: NARROW_NET_LAYOUT,
+                TYPED_JSON: TYPED_NET_LAYOUT}
+    equal(variant_documents(db, "leaf"), expected,
+          "net din holds a different document in the default and the narrow variant")
+    check_document(port, DEFAULT_PARAMETERS, NET_LAYOUT, "default layout before the reparse")
+    check_document(port, NARROW_PARAMETERS, NARROW_NET_LAYOUT,
+                   "narrow layout before the reparse")
+    check_document(port, TYPED_PARAMETERS, TYPED_NET_LAYOUT, "typed layout before the reparse")
+    equal(variant_documents(db, "top"), {"{}": INSTANCE_LAYOUT},
+          "top stores its document in its only variant")
 
-    # A publish must rebind each layout inside its own variant, never copy or
-    # overwrite across variants (contract items 2 and 3).
+    # A publish never reads, rewrites, or prunes the document table.
     post(port, FULL_REPARSE)
-    check_layout(port, DEFAULT_PARAMETERS, NET_LAYOUT, "default layout after the reparse")
-    check_layout(port, NARROW_PARAMETERS, NARROW_NET_LAYOUT, "narrow layout after the reparse")
-    check_layout(port, TYPED_PARAMETERS, None, "typed din layout after the reparse")
-    typed = named(get(port, module_url("leaf", **TYPED_PARAMETERS))["nets"], "typed nets")
-    equal(typed["tout"]["layout"], TYPED_NET_LAYOUT, "typed tout layout after the reparse")
-    equal(variant_layouts(db, "nets", "leaf", "din"), {
-        DEFAULT_JSON: NET_LAYOUT, NARROW_JSON: NARROW_NET_LAYOUT, TYPED_JSON: None,
-    }, "the reparsed din rows keep the layouts of their own variant")
-    equal(variant_layouts(db, "nets", "leaf", "tout"), {
-        DEFAULT_JSON: None, NARROW_JSON: None, TYPED_JSON: TYPED_NET_LAYOUT,
-    }, "the reparsed tout rows keep the layout of the typed variant")
-    equal(query(db, """
-        SELECT m.parameters, n.layout_json FROM nets n JOIN modules m ON m.id = n.module_id
-        WHERE m.name = 'leaf' AND n.name = 'din' ORDER BY m.parameters
-    """), [(TYPED_JSON, None), (DEFAULT_JSON, json.dumps(NET_LAYOUT)),
-           (NARROW_JSON, json.dumps(NARROW_NET_LAYOUT))],
-          "the stored din layout text of every variant after the reparse")
-    top = get(port, module_url("top"))
-    equal(named(top["instances"], "top instances")["u_default"]["layout"], INSTANCE_LAYOUT,
-          "default instance layout after the second reparse")
-    equal(named(top["instances"], "top instances")["u_typed"]["layout"], TYPED_INSTANCE_LAYOUT,
-          "typed instance layout after the second reparse")
-    equal(variant_layouts(db, "instances", "top", "u_default"), {"{}": INSTANCE_LAYOUT},
-          "top stores the instance layout in its only variant")
+    check_document(port, DEFAULT_PARAMETERS, NET_LAYOUT, "default layout after the reparse")
+    check_document(port, NARROW_PARAMETERS, NARROW_NET_LAYOUT,
+                   "narrow layout after the reparse")
+    check_document(port, TYPED_PARAMETERS, TYPED_NET_LAYOUT, "typed layout after the reparse")
+    equal(variant_documents(db, "leaf"), expected,
+          "the reparsed leaf documents are exactly the ones written")
+    equal(variant_documents(db, "top"), {"{}": INSTANCE_LAYOUT},
+          "the reparsed top document is the one written")
+
+    # Replacing one variant's document leaves the other two alone.
+    replacement = {"variant": "default, redrawn"}
+    equal(raw_get(port, layout_document_url("leaf", DEFAULT_PARAMETERS)),
+          (200, NET_LAYOUT), "the default document before the replacement")
+    status, answer = request(port, "PUT", layout_document_url("leaf", DEFAULT_PARAMETERS),
+                             replacement)
+    equal((status, answer), (200, {"status": "ok"}), "the replacement PUT response")
+    check_document(port, DEFAULT_PARAMETERS, replacement, "default layout after the replacement")
+    check_document(port, NARROW_PARAMETERS, NARROW_NET_LAYOUT,
+                   "narrow layout after the replacement")
+    check_document(port, TYPED_PARAMETERS, TYPED_NET_LAYOUT,
+                   "typed layout after the replacement")
+    equal(variant_documents(db, "leaf"),
+          {DEFAULT_JSON: replacement, NARROW_JSON: NARROW_NET_LAYOUT,
+           TYPED_JSON: TYPED_NET_LAYOUT},
+          "only the default variant's document changed")
 
 
 def check_reparse(port, db, top_source):
@@ -428,26 +441,23 @@ def check_reparse(port, db, top_source):
     equal(instance_target(db, "top", "u_narrow"),
           ('{"D":"4","T":"logic[7:0]","W":"2"}', "leaf",
            '{"D":"4","T":"logic[7:0]","W":"2"}'), "reparsed instance target")
-    # The retired W=4 variant took its layout with it; the new W=2 variant is
-    # not given a copy of it (contract item 2), and the variants that survive
-    # keep exactly what they held before the reparse.
-    check_layout(port, {"W": "2", "D": "4", "T": "logic[7:0]"}, None, "new variant layout")
-    check_layout(port, DEFAULT_PARAMETERS, NET_LAYOUT, "default layout after the variant change")
-    check_layout(port, TYPED_PARAMETERS, None, "typed layout after the variant change")
-    equal(variant_layouts(db, "nets", "leaf", "din"), {
-        DEFAULT_JSON: NET_LAYOUT, W2_JSON: None, TYPED_JSON: None,
-    }, "the surviving variants keep their own din layouts after the variant change")
-    equal(variant_layouts(db, "nets", "leaf", "tout"), {
-        DEFAULT_JSON: None, W2_JSON: None, TYPED_JSON: TYPED_NET_LAYOUT,
-    }, "the typed variant also keeps its own tout layout after the variant change")
-    equal(query(db, """
-        SELECT m.parameters, n.layout_json FROM nets n JOIN modules m ON m.id = n.module_id
-        WHERE m.name = 'leaf' AND n.name = 'din' ORDER BY m.parameters
-    """), [(TYPED_JSON, None), (DEFAULT_JSON, json.dumps(NET_LAYOUT)), (W2_JSON, None)],
-          "the retired variant's layout text does not move to another variant")
-    top = get(port, module_url("top"))
-    equal(named(top["instances"], "top instances")["u_typed"]["layout"], TYPED_INSTANCE_LAYOUT,
-          "typed instance layout after the coverage change")
+    # The retired variant's document is not copied to the new variant and the
+    # surviving variants keep exactly what they held before the reparse.  The
+    # document keyed by the retired parameter text stays in the table, because
+    # module_layouts has no foreign key and a reparse never prunes it.
+    check_document(port, {"W": "2", "D": "4", "T": "logic[7:0]"}, None,
+                   "new variant layout")
+    check_document(port, DEFAULT_PARAMETERS, {"variant": "default, redrawn"},
+                   "default layout after the variant change")
+    check_document(port, TYPED_PARAMETERS, TYPED_NET_LAYOUT,
+                   "typed layout after the variant change")
+    equal(variant_documents(db, "leaf"), {
+        DEFAULT_JSON: {"variant": "default, redrawn"},
+        NARROW_JSON: NARROW_NET_LAYOUT,
+        TYPED_JSON: TYPED_NET_LAYOUT,
+    }, "the surviving variants keep their own documents and the retired one keeps its row")
+    equal(variant_documents(db, "top"), {"{}": INSTANCE_LAYOUT},
+          "the top document is untouched by the variant change")
 
 
 def test_parameter_variants(executable):

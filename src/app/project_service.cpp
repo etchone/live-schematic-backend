@@ -163,19 +163,24 @@ void ProjectService::set_logic_block_members(const std::string& module,
     storage_->set_logic_block_members(module, parameters, block, body);
 }
 
-void ProjectService::write_layout(const std::string& module,
-                                  const std::map<std::string, std::string>& parameters,
-                                  const nlohmann::json& body) {
-    // The body names instances and nets; everything else is a client error.
-    for (const auto& [key, value] : body.items()) {
-        (void)value;
-        if (key != "instances" && key != "nets") {
-            throw RequestError(RequestError::Kind::invalid, "unknown layout field: " + key);
-        }
-    }
+nlohmann::json ProjectService::get_layout(const std::string& module,
+                                          const std::map<std::string, std::string>& parameters) {
     std::lock_guard lock(mutex_);
-    storage_->write_layout(module, parameters, Storage::layout_map(body, "instances"),
-                           Storage::layout_map(body, "nets"));
+    return storage_->layout(module, parameters);
+}
+
+void ProjectService::put_layout(const std::string& module, const std::map<std::string, std::string>& parameters,
+                                const nlohmann::json& body) {
+    std::lock_guard lock(mutex_);
+    // The variant is resolved before the body is looked at, so clearing with a
+    // null body still rejects an unknown module or variant. Only then does a
+    // non-null body have to be the document itself, i.e. a JSON object. The
+    // lookup runs once; the writer part below only needs the variant again.
+    if (!storage_->module_exists(module, parameters)) {
+        throw RequestError(RequestError::Kind::not_found, "module variant not found: " + module);
+    }
+    if (body.is_null()) storage_->clear_layout(module, parameters);
+    else storage_->write_layout(module, parameters, body);
 }
 
 }  // namespace live_schematic

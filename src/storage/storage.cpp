@@ -104,10 +104,11 @@ private:
 };
 
 // One current schema. Development databases are squashed rather than migrated:
-// any user_version other than 0 (new file) or 6 (this schema) is rejected.
-// Version 6 changed the meaning of stored layouts: they are keyed by module
-// variant instead of being shared across a module's parameter variants, so an
-// older database's layouts cannot be attributed and must be rebuilt.
+// any user_version other than 0 (new file) or 7 (this schema) is rejected.
+// Version 7 made a layout the whole-canvas document of one module variant: it
+// lives in module_layouts, is opaque to the backend, and carries no foreign
+// key, so reparse neither reads nor rewrites it and a variant that disappears
+// from the analysis keeps its document until the variant comes back.
 // Logic blocks and their attribution are authored through REST only. The
 // module variant is the owning scope; members resolve by public object name.
 // Nesting lives only in logic_block_members: a block's parent is the single
@@ -130,14 +131,14 @@ CREATE TABLE instances (
     name TEXT NOT NULL, kind TEXT NOT NULL, parent_instance_id INTEGER REFERENCES instances(id),
     target_module_name TEXT, target_module_id INTEGER REFERENCES modules(id) ON DELETE SET NULL,
     file_id INTEGER NOT NULL REFERENCES source_files(id) ON DELETE CASCADE,
-    start_line INTEGER NOT NULL, end_line INTEGER NOT NULL, layout_json TEXT,
+    start_line INTEGER NOT NULL, end_line INTEGER NOT NULL,
     target_parameters TEXT NOT NULL DEFAULT '{}',
     UNIQUE(module_id, name)
 );
 CREATE INDEX instances_target ON instances(target_module_name);
 CREATE TABLE nets (
     id INTEGER PRIMARY KEY, module_id INTEGER NOT NULL REFERENCES modules(id) ON DELETE CASCADE,
-    name TEXT NOT NULL, data_type TEXT NOT NULL, layout_json TEXT,
+    name TEXT NOT NULL, data_type TEXT NOT NULL,
     bit_width INTEGER CHECK (bit_width IS NULL OR (typeof(bit_width) = 'integer' AND bit_width > 0)),
     UNIQUE(module_id, name)
 );
@@ -177,7 +178,6 @@ CREATE TABLE logic_blocks (
     id INTEGER PRIMARY KEY,
     module_id INTEGER NOT NULL REFERENCES modules(id) ON DELETE CASCADE,
     name TEXT NOT NULL,
-    layout_json TEXT,
     UNIQUE(module_id, name)
 );
 CREATE TABLE logic_block_members (
@@ -188,7 +188,18 @@ CREATE TABLE logic_block_members (
 );
 CREATE UNIQUE INDEX logic_block_parent ON logic_block_members(member_id) WHERE kind = 'logic_block';
 CREATE INDEX logic_block_members_member ON logic_block_members(kind, member_id);
-PRAGMA user_version = 6;
+-- One opaque canvas document per module variant. Deliberately no foreign key:
+-- a layout must outlive the analysis rows it was drawn from, so it cannot be
+-- cascaded away when a variant disappears from a reparse. parameters is the
+-- canonical json(module.parameters).dump() text, the same form modules stores.
+CREATE TABLE module_layouts (
+    module_name TEXT NOT NULL,
+    parameters  TEXT NOT NULL,
+    layout_json TEXT NOT NULL CHECK (json_valid(layout_json) AND json_type(layout_json) = 'object'),
+    updated_at  INTEGER NOT NULL,
+    PRIMARY KEY (module_name, parameters)
+);
+PRAGMA user_version = 7;
 )sql";
 
 std::string utf8(const std::filesystem::path& path) {
@@ -241,46 +252,28 @@ json range(const Statement& row) {
     return {{"file", row.text(0)}, {"start_line", row.number(1)}, {"end_line", row.number(2)}};
 }
 
-json layout(const std::string& text, const std::string& name) {
-    if (text.empty()) return nullptr;
-    auto parsed = json::parse(text, nullptr, false);
-    if (!parsed.is_object()) {
-        if (!parsed.is_null()) std::cerr << "Warning: invalid layout JSON for " << name << '\n';
-        return nullptr;
-    }
-    return parsed;
-}
-
 json parameter_json(const std::string& text) {
     auto parsed = json::parse(text, nullptr, false);
     return parsed.is_object() ? parsed : json::object();
 }
 
-// A stored layout is the raw JSON text of an object, or NULL for no layout.
-json layout_text(const json& value) { return value.is_object() ? json(value.dump()) : json(nullptr); }
+// The module_layouts key of one module variant: its name and its parameters
+// column text, the canonical json(module.parameters).dump() form. module is the
+// id resolved by Storage::variant, so it names exactly one row.
+struct VariantKey {
+    std::string name, parameters;
+};
+
+VariantKey variant_key(sqlite3* db, Id module) {
+    Statement query(db, "SELECT name,parameters FROM modules WHERE id = ?1");
+    query.bind(module);
+    if (!query.next()) {
+        throw std::runtime_error("module variant disappeared: " + std::to_string(module));
+    }
+    return {query.text(0), query.text(1)};
+}
 
 }  // namespace
-
-// Layout bodies accept exactly two top-level members. Each names a class of
-// objects and maps hierarchical names to layouts; null means the class is not
-// changed, so only keys present in the body are written.
-Storage::LayoutMap Storage::layout_map(const json& body, const char* field) {
-    LayoutMap layouts;
-    if (!body.contains(field) || body[field].is_null()) return layouts;
-    const auto& entries = body[field];
-    if (!entries.is_object()) {
-        throw RequestError(RequestError::Kind::invalid,
-                           std::string(field) + " must be an object or null");
-    }
-    for (const auto& [name, value] : entries.items()) {
-        if (!value.is_object() && !value.is_null()) {
-            throw RequestError(RequestError::Kind::invalid,
-                               std::string(field) + " layout for " + name + " must be an object or null");
-        }
-        layouts.emplace(name, value);
-    }
-    return layouts;
-}
 
 Storage::Storage(const std::filesystem::path& database) {
     sqlite3* raw = nullptr;
@@ -302,31 +295,19 @@ void Storage::publish(const std::vector<SourceSnapshot>& sources, const std::vec
         if (!version_row.next()) throw std::runtime_error("SQLite schema version unavailable");
         version = version_row.number(0);
     }
-    // A new file has version 0 and gets the current schema; version 6 already
+    // A new file has version 0 and gets the current schema; version 7 already
     // has it. Anything else is an old or foreign database: refuse before the
     // first write so the transaction rolls back and the file is untouched.
-    if (version != 0 && version != 6) {
+    if (version != 0 && version != 7) {
         throw std::runtime_error("unsupported SQLite schema version: " + std::to_string(version) +
-                                 " (expected 6); delete the database and restart");
+                                 " (expected 7); delete the database and restart");
     }
     if (version == 0) sql(db, schema);
 
-    // A layout belongs to one module variant, so its identity across startup
-    // imports is (module name, parameter mapping, local object name). The
-    // parameter mapping is the canonical json(module.parameters).dump() text
-    // that insert_module stores, matching how logic blocks are rebound.
-    sql(db, R"sql(
-CREATE TEMP TABLE instance_layout AS
-    SELECT m.name AS module, m.parameters AS parameters, i.name AS name,
-           i.layout_json AS layout_json
-    FROM instances i JOIN modules m ON m.id = i.module_id WHERE i.layout_json IS NOT NULL;
-CREATE TEMP TABLE net_layout AS
-    SELECT m.name AS module, m.parameters AS parameters, n.name AS name,
-           n.layout_json AS layout_json
-    FROM nets n JOIN modules m ON m.id = n.module_id WHERE n.layout_json IS NOT NULL;
-CREATE UNIQUE INDEX instance_layout_key ON instance_layout(module, parameters, name);
-CREATE UNIQUE INDEX net_layout_key ON net_layout(module, parameters, name);
-)sql");
+    // Layouts are not part of the analysis: module_layouts has no foreign key
+    // and is never read, rewritten, or pruned here. A variant that this publish
+    // no longer produces keeps its document row, and a variant that reappears
+    // later reads the same row back unchanged. This is the point of the table.
     // Logic blocks are authored through REST only, so the analysis never
     // produces them. Capture them by module variant and public name before the
     // analysis rows they may reference are dropped, then rebind by name after
@@ -334,8 +315,7 @@ CREATE UNIQUE INDEX net_layout_key ON net_layout(module, parameters, name);
     // tables exist and are empty.
     sql(db, R"sql(
 CREATE TEMP TABLE logic_block_saved AS
-    SELECT m.name AS module, m.parameters AS parameters, b.name AS name,
-           b.layout_json AS layout_json
+    SELECT m.name AS module, m.parameters AS parameters, b.name AS name
     FROM logic_blocks b JOIN modules m ON m.id = b.module_id;
 CREATE TEMP TABLE logic_member_saved AS
     SELECT m.name AS module, m.parameters AS parameters, b.name AS block, k.kind AS kind,
@@ -353,20 +333,18 @@ CREATE TEMP TABLE logic_member_saved AS
     Statement insert_module(db, R"sql(
 INSERT INTO modules(name,parameters,is_default,file_id,start_line,end_line) VALUES(?1,?2,?3,?4,?5,?6)
 )sql");
-    // ?9 is the owning module name and ?10 its parameter mapping. ?5 is the
-    // instance's target_parameters, which names the variant of the referenced
-    // module and must not be used to look up the owning variant's layout.
+    // ?4 is the instance's target module name and ?5 its target_parameters,
+    // which names the variant of the referenced module: the second subquery
+    // resolves it to target_module_id.
     Statement insert_instance(db, R"sql(
 INSERT INTO instances(module_id,name,kind,target_module_name,target_module_id,target_parameters,
-                      file_id,start_line,end_line,layout_json)
-VALUES(?1,?2,?3,NULLIF(?4,''),(SELECT id FROM modules WHERE name = ?4 AND parameters = ?5),?5,?6,?7,?8,
-       (SELECT layout_json FROM instance_layout
-        WHERE module = ?9 AND parameters = ?10 AND name = ?2))
+                      file_id,start_line,end_line)
+VALUES(?1,?2,?3,NULLIF(?4,''),(SELECT id FROM modules WHERE name = ?4 AND parameters = ?5),?5,?6,?7,?8)
 )sql");
+    // ?6 is the bit width, zero meaning unknown; NULLIF stores it as NULL.
     Statement insert_net(db, R"sql(
-INSERT INTO nets(module_id,name,data_type,layout_json,bit_width)
-VALUES(?1,?2,?3,(SELECT layout_json FROM net_layout
-                 WHERE module = ?4 AND parameters = ?5 AND name = ?2),NULLIF(?6,0))
+INSERT INTO nets(module_id,name,data_type,bit_width)
+VALUES(?1,?2,?3,NULLIF(?4,0))
 )sql");
     Statement insert_port(db, R"sql(
 INSERT INTO module_ports(module_id,name,direction,net_id)
@@ -402,11 +380,10 @@ VALUES(?1,?2,?3,?4,?5,?6,NULLIF(?7,''))
             const auto kind = instance.target.empty() ? "block" : "module";
             instances.emplace(instance.name, insert_instance.insert(
                 id, instance.name, kind, instance.target, json(instance.parameters).dump(),
-                file_ids.at(utf8(loc.file)), loc.start_line, loc.end_line, module.name, parameters));
+                file_ids.at(utf8(loc.file)), loc.start_line, loc.end_line));
         }
         for (const auto& net : module.nets) {
-            nets.emplace(net.name, insert_net.insert(id, net.name, net.data_type, module.name, parameters,
-                                                      net.bit_width));
+            nets.emplace(net.name, insert_net.insert(id, net.name, net.data_type, net.bit_width));
         }
         for (const auto& port : module.ports) insert_port.insert(id, port.name, port.direction);
         for (const auto& endpoint : module.endpoints) {
@@ -429,8 +406,8 @@ VALUES(?1,?2,?3,?4,?5,?6,NULLIF(?7,''))
     // parameter mapping) and block name. Member rows are the only nesting
     // record, so rebinding them by name restores the whole tree.
     sql(db, R"sql(
-INSERT INTO logic_blocks(module_id,name,layout_json)
-SELECT m.id, s.name, s.layout_json
+INSERT INTO logic_blocks(module_id,name)
+SELECT m.id, s.name
 FROM logic_block_saved s JOIN modules m ON m.name = s.module AND m.parameters = s.parameters;
 WITH resolved AS (
     SELECT b.id AS owner, s.kind AS kind,
@@ -447,7 +424,6 @@ INSERT OR IGNORE INTO logic_block_members(logic_block_id,kind,member_id)
 SELECT owner,kind,member FROM resolved WHERE member IS NOT NULL;
 DROP TABLE logic_block_saved; DROP TABLE logic_member_saved;
 )sql");
-    sql(db, "DROP TABLE instance_layout; DROP TABLE net_layout");
     transaction.commit();
 }
 
@@ -502,21 +478,20 @@ WHERE p.module_id = ?1 ORDER BY p.rowid
     }
     {
         Statement query(db, R"sql(
-SELECT f.path,i.start_line,i.end_line,i.name,i.target_module_name,i.layout_json,i.target_parameters
+SELECT f.path,i.start_line,i.end_line,i.name,i.target_module_name,i.target_parameters
 FROM instances i JOIN source_files f ON f.id = i.file_id
 WHERE i.module_id = ?1 ORDER BY i.id
 )sql");
         query.bind(id);
         while (query.next()) {
             instances.push_back({{"name", query.text(3)}, {"target", query.text(4)},
-                                 {"parameters", parameter_json(query.text(6))},
-                                 {"source", range(query)},
-                                 {"layout", layout(query.text(5), query.text(3))}});
+                                 {"parameters", parameter_json(query.text(5))},
+                                 {"source", range(query)}});
         }
     }
     {
         Statement query(db, R"sql(
-SELECT n.id,n.name,n.data_type,n.layout_json,n.bit_width FROM nets n
+SELECT n.id,n.name,n.data_type,n.bit_width FROM nets n
 WHERE n.module_id = ?1 ORDER BY n.id
 )sql");
         Statement connections(db, R"sql(
@@ -532,8 +507,8 @@ WHERE e.net_id = ?1 ORDER BY e.id
                                      {"role", connections.text(2)}});
             }
             nets.push_back({{"name", query.text(1)}, {"data_type", query.text(2)},
-                            {"layout", layout(query.text(3), query.text(1))}, {"endpoints", std::move(endpoints)},
-                            {"bit_width", query.nullable_number(4)}});
+                            {"endpoints", std::move(endpoints)},
+                            {"bit_width", query.nullable_number(3)}});
         }
     }
     json blocks = json::array(), domains = json::array();
@@ -573,7 +548,70 @@ WHERE a.block_id = ?1 ORDER BY a.rowid
     return {{"name", name}, {"parameters", std::move(module_parameters)}, {"source", std::move(source)},
             {"ports", std::move(ports)}, {"instances", std::move(instances)}, {"nets", std::move(nets)},
             {"blocks", std::move(blocks)}, {"domains", std::move(domains)},
-            {"logic_blocks", logic_block_rows(id)}};
+            {"logic_blocks", logic_block_rows(id)}, {"layout", layout_document(id)}};
+}
+
+json Storage::layout_document(Id module) const {
+    // module_layouts has no foreign key, so the row is looked up by the owning
+    // variant's (name, canonical parameters) key rather than by module id. A
+    // missing row is the normal "no layout yet" state and reads as null; the
+    // CHECK constraint keeps a stored value a JSON object. module is the id
+    // resolved by variant(), so a missing modules row is an internal error.
+    const auto key = variant_key(db_.get(), module);
+    Statement query(db_.get(), "SELECT layout_json FROM module_layouts WHERE module_name = ?1 AND parameters = ?2");
+    query.bind(key.name, key.parameters);
+    if (!query.next()) return nullptr;
+    auto parsed = json::parse(query.text(0), nullptr, false);
+    return parsed.is_object() ? parsed : json(nullptr);
+}
+
+nlohmann::json Storage::layout(const std::string& name,
+                               const std::map<std::string, std::string>& parameters) const {
+    const auto id = variant(name, parameters);
+    if (!id) throw RequestError(RequestError::Kind::not_found, "module variant not found: " + name);
+    return layout_document(id);
+}
+
+bool Storage::module_exists(const std::string& name,
+                            const std::map<std::string, std::string>& parameters) const {
+    // Throws QueryError for an unknown parameter name, exactly as a query does,
+    // so a write rejects the same parameter requests as a read.
+    return variant(name, parameters) != 0;
+}
+
+void Storage::write_layout(const std::string& module, const std::map<std::string, std::string>& parameters,
+                           const json& document) {
+    // A document is opaque: the backend only requires a JSON object, and stores
+    // its dump() text verbatim. Any other value is a client error.
+    if (!document.is_object()) {
+        throw RequestError(RequestError::Kind::invalid, "layout document must be a JSON object or null");
+    }
+    Transaction write(db_.get(), "BEGIN IMMEDIATE");
+    const auto module_id = variant(module, parameters);
+    if (!module_id) throw RequestError(RequestError::Kind::not_found, "module variant not found: " + module);
+    Statement upsert(db_.get(), R"sql(
+INSERT INTO module_layouts(module_name,parameters,layout_json,updated_at)
+VALUES(?1,?2,?3,CAST(strftime('%s','now') AS INTEGER))
+ON CONFLICT(module_name,parameters) DO UPDATE
+SET layout_json = excluded.layout_json, updated_at = excluded.updated_at
+)sql");
+    // The row is keyed by the variant's stored name and parameters text, never
+    // by its module id, so it survives the row churn a republish causes. The
+    // key is read once into locals: two calls in one argument list would each
+    // open a statement and their evaluation order is unspecified.
+    const auto key = variant_key(db_.get(), module_id);
+    upsert.insert(key.name, key.parameters, document.dump());
+    write.commit();
+}
+
+void Storage::clear_layout(const std::string& module, const std::map<std::string, std::string>& parameters) {
+    Transaction write(db_.get(), "BEGIN IMMEDIATE");
+    const auto module_id = variant(module, parameters);
+    if (!module_id) throw RequestError(RequestError::Kind::not_found, "module variant not found: " + module);
+    Statement remove(db_.get(), "DELETE FROM module_layouts WHERE module_name = ?1 AND parameters = ?2");
+    const auto key = variant_key(db_.get(), module_id);
+    remove.insert(key.name, key.parameters);
+    write.commit();
 }
 
 Storage::Id Storage::variant(const std::string& name,
@@ -693,14 +731,13 @@ nlohmann::json Storage::logic_block_rows(Id module) const {
 SELECT b.id,b.name,(
     SELECT k.logic_block_id FROM logic_block_members k
     WHERE k.kind = 'logic_block' AND k.member_id = b.id
-),b.layout_json FROM logic_blocks b
+) FROM logic_blocks b
 WHERE b.module_id = ?1 ORDER BY b.id
 )sql");
         query.bind(module);
         while (query.next()) {
             rows.push_back({{"id", query.number(0)}, {"name", query.text(1)},
-                            {"parent_id", query.nullable_number(2)},
-                            {"layout", layout(query.text(3), query.text(1))}, {"members", json::array()}});
+                            {"parent_id", query.nullable_number(2)}, {"members", json::array()}});
         }
     }
     std::map<Id, json*> by_id;
@@ -738,7 +775,7 @@ nlohmann::json Storage::create_logic_block(const std::string& module,
                                            const json& body) {
     std::set<std::string> keys;
     for (const auto& [key, value] : body.items()) {
-        if (key != "name" && key != "parent" && key != "layout") {
+        if (key != "name" && key != "parent") {
             throw RequestError(RequestError::Kind::invalid, "unknown logic block field: " + key);
         }
         keys.insert(key);
@@ -746,13 +783,7 @@ nlohmann::json Storage::create_logic_block(const std::string& module,
     if (!keys.count("name") || !body["name"].is_string() || body["name"].get<std::string>().empty()) {
         throw RequestError(RequestError::Kind::invalid, "logic block name must be a nonempty string");
     }
-    if (body.contains("layout") && !body["layout"].is_null() && !body["layout"].is_object()) {
-        throw RequestError(RequestError::Kind::invalid, "logic block layout must be an object or null");
-    }
     const auto& name = body["name"].get_ref<const std::string&>();
-    const auto layout_text = body.contains("layout") && body["layout"].is_object()
-                                 ? json(body["layout"].dump())
-                                 : json(nullptr);
     Transaction write(db_.get(), "BEGIN IMMEDIATE");
     const auto module_id = variant(module, parameters);
     if (!module_id) {
@@ -762,8 +793,8 @@ nlohmann::json Storage::create_logic_block(const std::string& module,
     if (logic_block_by_name(module_id, name)) {
         throw RequestError(RequestError::Kind::conflict, "logic block already exists: " + name);
     }
-    Statement insert(db_.get(), "INSERT INTO logic_blocks(module_id,name,layout_json) VALUES(?1,?2,?3)");
-    const auto id = insert.insert(module_id, name, layout_text);
+    Statement insert(db_.get(), "INSERT INTO logic_blocks(module_id,name) VALUES(?1,?2)");
+    const auto id = insert.insert(module_id, name);
     set_parent(id, parent);
     write.commit();
     return {{"id", id}, {"name", name}};
@@ -778,7 +809,7 @@ void Storage::update_logic_block(const std::string& module,
     const auto id = logic_block_id(module_id, block);
     if (!id) throw RequestError(RequestError::Kind::not_found, "logic block not found: " + block);
     for (const auto& [key, value] : body.items()) {
-        if (key != "name" && key != "parent" && key != "layout") {
+        if (key != "name" && key != "parent") {
             throw RequestError(RequestError::Kind::invalid, "unknown logic block field: " + key);
         }
     }
@@ -801,14 +832,6 @@ void Storage::update_logic_block(const std::string& module,
             if (walk == id) throw RequestError(RequestError::Kind::invalid, "logic block parent would form a cycle");
         }
         set_parent(id, parent);
-    }
-    if (body.contains("layout")) {
-        const auto& layout_value = body["layout"];
-        if (!layout_value.is_null() && !layout_value.is_object()) {
-            throw RequestError(RequestError::Kind::invalid, "logic block layout must be an object or null");
-        }
-        Statement update(db_.get(), "UPDATE logic_blocks SET layout_json = ?3 WHERE id = ?1 AND module_id = ?2");
-        update.insert(id, module_id, layout_value.is_object() ? json(layout_value.dump()) : json(nullptr));
     }
     write.commit();
 }
@@ -901,36 +924,6 @@ void Storage::set_logic_block_members(const std::string& module,
             else insert.insert(id, kind, member_key);
         }
     }
-    write.commit();
-}
-
-void Storage::write_layouts(Id module, const char* table, const LayoutMap& layouts) const {
-    // Both tables expose the same (module_id, name) key and layout_json column.
-    const auto instances = std::string_view(table) == "instances";
-    Statement select(db_.get(), instances ? "SELECT id FROM instances WHERE module_id = ?1 AND name = ?2"
-                                          : "SELECT id FROM nets WHERE module_id = ?1 AND name = ?2");
-    Statement update(db_.get(),
-                     instances ? "UPDATE instances SET layout_json = ?3 WHERE id = ?1 AND module_id = ?2"
-                               : "UPDATE nets SET layout_json = ?3 WHERE id = ?1 AND module_id = ?2");
-    for (const auto& [name, value] : layouts) {
-        select.bind(module, name);
-        if (!select.next()) {
-            throw RequestError(RequestError::Kind::not_found, std::string(table) + " not found: " + name);
-        }
-        update.insert(select.number(0), module, layout_text(value));
-    }
-}
-
-void Storage::write_layout(const std::string& module, const std::map<std::string, std::string>& parameters,
-                           const LayoutMap& instances, const LayoutMap& nets) {
-    Transaction write(db_.get(), "BEGIN IMMEDIATE");
-    const auto module_id = variant(module, parameters);
-    if (!module_id) throw RequestError(RequestError::Kind::not_found, "module variant not found: " + module);
-    // SQLite's UNIQUE(module_id, name) makes each pair resolve to one row. The
-    // Transaction rolls back on any rejection, so an unknown name leaves every
-    // other layout in the request unwritten as well.
-    write_layouts(module_id, "instances", instances);
-    write_layouts(module_id, "nets", nets);
     write.commit();
 }
 

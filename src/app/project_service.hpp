@@ -44,10 +44,20 @@ public:
     void set_logic_block_members(const std::string& module,
                                  const std::map<std::string, std::string>& parameters,
                                  const std::string& block, const nlohmann::json& body);
-    // Writes the instance and net layouts named by the body in one transaction;
-    // see Storage::write_layout.
-    void write_layout(const std::string& module, const std::map<std::string, std::string>& parameters,
-                      const nlohmann::json& body);
+    // One opaque canvas document per module parameter variant. get_layout reads
+    // it (null when the variant has none) and returns null for an unknown
+    // module or variant; put_layout replaces the whole document or, when the
+    // body is null, deletes it. See Storage::layout.
+    // Throws QueryError for an unknown parameter name and RequestError::not_found
+    // for an unknown module or variant, exactly as a module query does; a
+    // variant without a document returns json null rather than throwing.
+    nlohmann::json get_layout(const std::string& module,
+                              const std::map<std::string, std::string>& parameters);
+    // Throws QueryError for an unknown parameter name, RequestError::not_found
+    // for an unknown module or variant, and RequestError::invalid for a body
+    // that is neither an object nor null.
+    void put_layout(const std::string& module, const std::map<std::string, std::string>& parameters,
+                    const nlohmann::json& body);
     void reparse();
     void reparse_file(const std::filesystem::path& file);
 
