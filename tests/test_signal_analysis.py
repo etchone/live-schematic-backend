@@ -201,7 +201,7 @@ def test_signals(executable):
         database = cwd / "signals.db"
         with service(executable, cwd, manifest, database) as port:
             check_graph(port, database, source)
-            expect_version(database, 8)
+            expect_version(database, 9)
 
         # The layout document lives in module_layouts, which a publish never
         # reads or rewrites. A publish write failure must leave the schema, its
@@ -218,18 +218,18 @@ def test_signals(executable):
         expect_startup_failure(executable, cwd, manifest, database, "publish write failure",
                                diagnostic="fixture publish write failure")
         equal(snapshot(database), committed, "failed publish preserves the v8 schema and the layout document")
-        expect_version(database, 8)
+        expect_version(database, 9)
         with closing(sqlite3.connect(database)) as conn, conn:
             conn.execute("DROP TRIGGER fail_publish")
         with service(executable, cwd, manifest, database) as port:
             check_graph(port, database, source, documents=LAYOUT_DOCUMENT)
-            expect_version(database, 8)
+            expect_version(database, 9)
 
         shifted = "// Shift source ranges on the next import.\n" + fixture
         source.write_text(shifted, encoding="utf-8")
         with service(executable, cwd, manifest, database) as port:
             check_graph(port, database, source, offset=1, documents=LAYOUT_DOCUMENT)
-            expect_version(database, 8)
+            expect_version(database, 9)
         baseline = snapshot(database)
         invalid = shifted.replace("assign a = b & c;", "assign a = ;", 1)
         require(invalid != shifted, "malformed syntax fixture must replace the original assign")

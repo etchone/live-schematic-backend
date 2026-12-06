@@ -122,7 +122,7 @@ def check_module(graph, name, parameters, widths, context):
 
 
 def check_schema(db):
-    expect_version(db, 8)
+    expect_version(db, 9)
     with closing(sqlite3.connect(db.as_uri() + "?mode=ro", uri=True)) as conn:
         for table, column, kind in (
             ("modules", "parameters", "TEXT"),

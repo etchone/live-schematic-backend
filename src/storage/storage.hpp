@@ -30,7 +30,12 @@ public:
 class Storage {
 public:
     explicit Storage(const std::filesystem::path& database);
-    void publish(const std::vector<SourceSnapshot>& sources, const std::vector<Module>& modules);
+    // Replaces the published analysis. declarations is the start-up module scan
+    // of the ordinary sources; it is written in the same transaction and is
+    // only read back by the index, never by the analysis itself.
+    void publish(const std::vector<SourceSnapshot>& sources,
+                 const std::vector<SourceDeclaration>& declarations,
+                 const std::vector<Module>& modules);
     nlohmann::json module(const std::string& name,
                           const std::map<std::string, std::string>& parameters = {}) const;
     nlohmann::json module_source(const std::string& name) const;

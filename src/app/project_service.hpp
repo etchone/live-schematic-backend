@@ -67,6 +67,7 @@ private:
     const std::filesystem::path filelist_;
     Filelist filelist_options_;
     std::vector<SourceSnapshot> sources_;
+    std::vector<SourceDeclaration> declarations_;
     std::vector<SourceSnapshot> headers_;
     std::unique_ptr<Storage> storage_;
     mutable std::mutex mutex_;

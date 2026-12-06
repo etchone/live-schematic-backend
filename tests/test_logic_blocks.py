@@ -677,7 +677,7 @@ def check_delete(port, db, datapath):
 
 
 def check_schema(db):
-    expect_version(db, 8)
+    expect_version(db, 9)
     with closing(sqlite3.connect(db.as_uri() + "?mode=ro", uri=True)) as conn:
         tables = {row[0] for row in conn.execute(
             "SELECT name FROM sqlite_master WHERE type = 'table'")}

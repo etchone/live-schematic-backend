@@ -1,6 +1,7 @@
 #include "project_service.hpp"
 
 #include "project/filelist.hpp"
+#include "project/module_scan.hpp"
 
 #include <algorithm>
 #include <utility>
@@ -12,15 +13,27 @@ namespace {
 
 struct LoadedProject {
     Filelist filelist;
+    // Every analysed source: the ordinary ones followed by the `-v` library
+    // ones, which this node still parses like any other. Publishing them keeps
+    // a `-v` module queryable.
     std::vector<SourceSnapshot> sources;
+    // The start-up module scan. It covers ordinary sources only: a library
+    // file is indexed when a later node parses it on demand.
+    std::vector<SourceDeclaration> declarations;
 };
 
 LoadedProject load_project(const fs::path& filelist) {
     auto options = load_project_filelist(filelist);
-    std::vector<SourceSnapshot> sources;
-    sources.reserve(options.sources.size());
-    for (const auto& source : options.sources) sources.push_back(read_source_snapshot(source));
-    return {std::move(options), std::move(sources)};
+    LoadedProject project{std::move(options), {}, {}};
+    auto& list = project.filelist;
+    project.sources.reserve(list.sources.size() + list.library_sources.size());
+    project.declarations.reserve(list.sources.size());
+    for (const auto& source : list.sources) {
+        project.sources.push_back(read_source_snapshot(source));
+        project.declarations.push_back({source, module_declarations(project.sources.back().text)});
+    }
+    for (const auto& source : list.library_sources) project.sources.push_back(read_source_snapshot(source));
+    return project;
 }
 
 template<class Operation>
@@ -40,6 +53,7 @@ ProjectService::ProjectService(fs::path filelist, fs::path database) : filelist_
     auto project = load_project(filelist_);
     filelist_options_ = std::move(project.filelist);
     sources_ = std::move(project.sources);
+    declarations_ = std::move(project.declarations);
     auto analysis = analyze_project(sources_, {}, filelist_options_.include_dirs,
                                     filelist_options_.defines, true, true);
     headers_ = std::move(analysis.headers);
@@ -50,7 +64,7 @@ ProjectService::ProjectService(fs::path filelist, fs::path database) : filelist_
 void ProjectService::publish(std::vector<Module> modules, const std::vector<SourceSnapshot>& headers) {
     std::vector<SourceSnapshot> published = sources_;
     published.insert(published.end(), headers.begin(), headers.end());
-    storage_->publish(published, modules);
+    storage_->publish(published, declarations_, modules);
 }
 
 void ProjectService::reparse() {
@@ -62,6 +76,7 @@ void ProjectService::reparse() {
     });
     filelist_options_ = std::move(project.filelist);
     sources_ = std::move(project.sources);
+    declarations_ = std::move(project.declarations);
     headers_ = std::move(analysis.headers);
     publish(std::move(analysis.modules), headers_);
 }
@@ -108,7 +123,7 @@ void ProjectService::reparse_file(const fs::path& file) {
     // sources plus every header the analysis discovered (registered or new).
     std::vector<SourceSnapshot> published = sources;
     published.insert(published.end(), analysis.headers.begin(), analysis.headers.end());
-    storage_->publish(published, analysis.modules);
+    storage_->publish(published, declarations_, analysis.modules);
     sources_ = std::move(sources);
     headers_ = analysis.headers;
 }

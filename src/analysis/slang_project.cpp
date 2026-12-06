@@ -417,8 +417,4 @@ AnalysisResult analyze_project(const std::vector<SourceSnapshot>& sources,
     return {std::move(modules), std::move(discovered_headers)};
 }
 
-std::vector<Module> analyze(const std::vector<SourceSnapshot>& sources, bool allow_missing_modules) {
-    return analyze_project(sources, {}, {}, {}, true, allow_missing_modules).modules;
-}
-
 }  // namespace live_schematic

@@ -67,17 +67,19 @@ struct AnalysisResult {
     std::vector<SourceSnapshot> headers;
 };
 
+// A source file and the modules it declares, as the start-up scan found them.
+// A file that declares nothing still has an entry: the scan covers every
+// ordinary source, not only those the analysis reached.
+struct SourceDeclaration {
+    std::filesystem::path file;
+    std::vector<std::string> modules;
+};
+
 AnalysisResult analyze_project(const std::vector<SourceSnapshot>& sources,
                                const std::vector<SourceSnapshot>& headers,
                                const std::vector<std::filesystem::path>& include_dirs,
                                const std::vector<std::string>& defines,
                                bool discover_headers,
                                bool allow_missing_modules = false);
-
-// Analyzes the supplied source snapshots. Source ranges are inclusive and one-based.
-// When allow_missing_modules is true, an unresolved instance has no bound endpoints.
-std::vector<Module> analyze(const std::vector<SourceSnapshot>& sources,
-                            bool allow_missing_modules = false);
-std::vector<Module> analyze(const std::vector<std::filesystem::path>& sources);
 
 }  // namespace live_schematic

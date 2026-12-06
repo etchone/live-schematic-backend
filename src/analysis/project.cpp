@@ -3,7 +3,6 @@
 #include <fstream>
 #include <iterator>
 #include <stdexcept>
-#include <utility>
 
 namespace live_schematic {
 namespace {
@@ -28,13 +27,6 @@ SourceSnapshot read_source_snapshot(const Path& file) {
         throw std::runtime_error(file.string() + ":1: RTL source changed while reading");
     }
     return {file, std::move(text), mtime};
-}
-
-std::vector<Module> analyze(const std::vector<Path>& sources) {
-    std::vector<SourceSnapshot> snapshots;
-    snapshots.reserve(sources.size());
-    for (const auto& source : sources) snapshots.push_back(read_source_snapshot(source));
-    return analyze(snapshots);
 }
 
 }  // namespace live_schematic

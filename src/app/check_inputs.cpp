@@ -15,8 +15,8 @@ int main(int argc, char* argv[]) {
         return 2;
     }
     try {
-        const auto sources = live_schematic::load_filelist(live_schematic::path_from_utf8(argv[2]));
-        for (const auto& source : sources) {
+        const auto project = live_schematic::load_project_filelist(live_schematic::path_from_utf8(argv[2]));
+        for (const auto& source : project.sources) {
             const auto utf8 = source.u8string();
             std::cout.write(reinterpret_cast<const char*>(utf8.data()),
                             static_cast<std::streamsize>(utf8.size()))

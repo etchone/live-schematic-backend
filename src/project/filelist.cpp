@@ -2,6 +2,7 @@
 
 #include <algorithm>
 #include <fstream>
+#include <iterator>
 #include <stdexcept>
 #include <string>
 
@@ -18,6 +19,9 @@ fs::path path_from_utf8(const std::string& value) {
 
 namespace {
 
+// A `-f` chain deeper than this is rejected, which bounds the recursion.
+constexpr std::size_t max_include_depth = 32;
+
 std::string error_text(const std::error_code& error) {
     return error ? ": " + error.message() : "";
 }
@@ -25,68 +29,6 @@ std::string error_text(const std::error_code& error) {
 [[noreturn]] void fail(const fs::path& filelist, std::size_t line, const std::string& message) {
     throw std::runtime_error(filelist.string() + ':' + std::to_string(line) + ": " + message);
 }
-
-}  // namespace
-
-std::vector<fs::path> load_filelist(const fs::path& filelist) {
-    std::error_code filelist_error;
-    const auto filelist_status = fs::status(filelist, filelist_error);
-    if (filelist_error || !fs::is_regular_file(filelist_status)) {
-        throw std::runtime_error("cannot read file list: " + filelist.string() +
-                                 error_text(filelist_error));
-    }
-    std::ifstream input(filelist, std::ios::binary);
-    if (!input) {
-        throw std::runtime_error("cannot read file list: " + filelist.string());
-    }
-
-    std::vector<fs::path> sources;
-    std::size_t line_number = 0;
-    for (std::string line; std::getline(input, line);) {
-        ++line_number;
-        if (line_number == 1 && line.compare(0, 3, "\xef\xbb\xbf") == 0) {
-            line.erase(0, 3);
-        }
-        const auto first = line.find_first_not_of(" \t\r");
-        if (first == std::string::npos) {
-            continue;
-        }
-        const auto last = line.find_last_not_of(" \t\r");
-        const auto entry = line.substr(first, last - first + 1);
-        if (entry.find('\0') != std::string::npos) {
-            fail(filelist, line_number, "NUL in source path");
-        }
-        if (entry.front() == '+' || entry.front() == '-') {
-            fail(filelist, line_number, "unsupported file list option: " + entry);
-        }
-
-        const auto source = path_from_utf8(entry);
-        std::error_code error;
-        const auto status = fs::status(source, error);
-        if (error || !fs::is_regular_file(status)) {
-            fail(filelist, line_number, "cannot read source file: " + entry + error_text(error));
-        }
-        std::ifstream source_input(source, std::ios::binary);
-        if (!source_input) {
-            fail(filelist, line_number, "cannot read source file: " + entry);
-        }
-        const auto normalized = fs::canonical(source, error);
-        if (error) {
-            fail(filelist, line_number,
-                 "cannot normalize source file: " + entry + error_text(error));
-        }
-        sources.push_back(normalized);
-    }
-    if (!input.eof() || input.bad()) {
-        throw std::runtime_error("error reading file list: " + filelist.string());
-    }
-    if (sources.empty()) {
-        throw std::runtime_error("empty file list: " + filelist.string());
-    }
-    return sources;
-}
-
-namespace {
 
 std::vector<std::string> split_plus(const std::string& value, const fs::path& filelist,
                                     std::size_t line_number, const std::string& kind) {
@@ -103,19 +45,41 @@ std::vector<std::string> split_plus(const std::string& value, const fs::path& fi
     return parts;
 }
 
-}  // namespace
+// A regular file that can be opened, reported at the entry that names it.
+fs::path open_file(const std::string& text, const fs::path& filelist, std::size_t line,
+                   const std::string& kind) {
+    const auto file = path_from_utf8(text);
+    std::error_code error;
+    if (error || !fs::is_regular_file(fs::status(file, error))) {
+        fail(filelist, line, "cannot read " + kind + ": " + text + error_text(error));
+    }
+    if (!std::ifstream(file, std::ios::binary)) fail(filelist, line, "cannot read " + kind + ": " + text);
+    const auto normalized = fs::canonical(file, error);
+    if (error) fail(filelist, line, "cannot normalize " + kind + ": " + text);
+    return normalized;
+}
 
-Filelist load_project_filelist(const fs::path& filelist) {
-    std::error_code filelist_error;
-    const auto filelist_status = fs::status(filelist, filelist_error);
-    if (filelist_error || !fs::is_regular_file(filelist_status)) {
-        throw std::runtime_error("cannot read file list: " + filelist.string() +
-                                 error_text(filelist_error));
+// The value after an option's leading '+' or '-' marker, with the single
+// space that may separate a "-f a.f" style option from its argument dropped.
+// A bare marker with no value yields an empty string, which is an error later.
+std::string option_value(const std::string& entry, std::string_view marker) {
+    if (entry.rfind(marker, 0) != 0) return {};
+    auto value = entry.substr(marker.size());
+    const auto first = value.find_first_not_of(" \t\r");
+    return first == std::string::npos ? std::string() : value.substr(first);
+}
+
+// Reads one v list into result, appending to it rather than replacing it: an
+// included list extends its includer. active is the chain being read, so a
+// file that is reached twice on one path is a cycle.
+void read_list(const fs::path& filelist, std::vector<fs::path>& active, Filelist& result) {
+    std::error_code status_error;
+    if (status_error || !fs::is_regular_file(fs::status(filelist, status_error))) {
+        throw std::runtime_error("cannot read file list: " + filelist.string() + error_text(status_error));
     }
     std::ifstream input(filelist, std::ios::binary);
     if (!input) throw std::runtime_error("cannot read file list: " + filelist.string());
-
-    Filelist result;
+    active.push_back(filelist);
     std::size_t line_number = 0;
     for (std::string line; std::getline(input, line);) {
         ++line_number;
@@ -126,51 +90,68 @@ Filelist load_project_filelist(const fs::path& filelist) {
         const auto entry = line.substr(first, last - first + 1);
         if (entry.find('\0') != std::string::npos) fail(filelist, line_number, "NUL in file list entry");
 
-        if (entry.rfind("+incdir+", 0) == 0) {
-            for (const auto& value : split_plus(entry.substr(8), filelist, line_number, "include directory")) {
-                const auto directory = path_from_utf8(value);
+        if (const auto value = option_value(entry, "+incdir+"); !value.empty()) {
+            for (const auto& item : split_plus(value, filelist, line_number, "include directory")) {
+                const auto directory = path_from_utf8(item);
                 std::error_code error;
-                const auto status = fs::status(directory, error);
-                if (error || !fs::is_directory(status)) {
-                    fail(filelist, line_number, "cannot read include directory: " + value + error_text(error));
+                if (error || !fs::is_directory(fs::status(directory, error))) {
+                    fail(filelist, line_number, "cannot read include directory: " + item + error_text(error));
                 }
                 const auto normalized = fs::canonical(directory, error);
-                if (error) fail(filelist, line_number, "cannot normalize include directory: " + value);
+                if (error) fail(filelist, line_number, "cannot normalize include directory: " + item);
                 result.include_dirs.push_back(normalized);
             }
-            continue;
-        }
-        if (entry.rfind("+define+", 0) == 0) {
+        } else if (const auto value = option_value(entry, "+define+"); !value.empty()) {
             // Later definitions of the same macro win, matching simulator
             // command-line behavior; the order is otherwise preserved.
-            for (auto& value : split_plus(entry.substr(8), filelist, line_number, "define")) {
-                const auto name = value.substr(0, value.find('='));
+            for (auto& item : split_plus(value, filelist, line_number, "define")) {
+                const auto name = item.substr(0, item.find('='));
                 const auto previous = std::find_if(result.defines.begin(), result.defines.end(),
-                                                   [&](const std::string& item) {
-                                                       return item.substr(0, item.find('=')) == name;
+                                                   [&](const std::string& define) {
+                                                       return define.substr(0, define.find('=')) == name;
                                                    });
-                if (previous == result.defines.end()) result.defines.push_back(std::move(value));
-                else *previous = std::move(value);
+                if (previous == result.defines.end()) result.defines.push_back(std::move(item));
+                else *previous = std::move(item);
             }
-            continue;
-        }
-        if (entry.front() == '+' || entry.front() == '-') {
+        } else if (const auto value = option_value(entry, "-f"); !value.empty()) {
+            // Inside a v list, `-f` names another v list to include; the -f
+            // command-line argument that names the top v list is not this.
+            for (const auto& item : split_plus(value, filelist, line_number, "file list")) {
+                std::error_code error;
+                const auto included = fs::canonical(path_from_utf8(item), error);
+                if (error) fail(filelist, line_number, "cannot include file list: " + item + error_text(error));
+                if (std::count(active.begin(), active.end(), included) != 0) {
+                    fail(filelist, line_number, "file list includes itself: " + item);
+                }
+                if (active.size() >= max_include_depth) {
+                    fail(filelist, line_number, "file list includes nested too deeply: " + item);
+                }
+                read_list(included, active, result);
+            }
+        } else if (const auto value = option_value(entry, "-v"); !value.empty()) {
+            // A `-v` entry is its own list, never an ordinary source.
+            for (const auto& item : split_plus(value, filelist, line_number, "library file")) {
+                result.library_sources.push_back(open_file(item, filelist, line_number, "library file"));
+            }
+        } else if (entry.front() == '+' || entry.front() == '-') {
             fail(filelist, line_number, "unsupported file list option: " + entry);
+        } else {
+            result.sources.push_back(open_file(entry, filelist, line_number, "source file"));
         }
-        const auto source = path_from_utf8(entry);
-        std::error_code error;
-        const auto status = fs::status(source, error);
-        if (error || !fs::is_regular_file(status)) {
-            fail(filelist, line_number, "cannot read source file: " + entry + error_text(error));
-        }
-        std::ifstream source_input(source, std::ios::binary);
-        if (!source_input) fail(filelist, line_number, "cannot read source file: " + entry);
-        const auto normalized = fs::canonical(source, error);
-        if (error) fail(filelist, line_number, "cannot normalize source file: " + entry);
-        result.sources.push_back(normalized);
     }
     if (!input.eof() || input.bad()) throw std::runtime_error("error reading file list: " + filelist.string());
-    if (result.sources.empty()) throw std::runtime_error("empty file list: " + filelist.string());
+    active.pop_back();
+}
+
+}  // namespace
+
+Filelist load_project_filelist(const fs::path& filelist) {
+    Filelist result;
+    std::vector<fs::path> active;
+    read_list(filelist, active, result);
+    if (result.sources.empty() && result.library_sources.empty()) {
+        throw std::runtime_error("empty file list: " + filelist.string());
+    }
     return result;
 }
 

@@ -111,9 +111,23 @@ def test_contract(executable: Path) -> None:
         directory = root / "directory.f"
         directory.write_text("sources\n", encoding="utf-8")
         expect_error(run(executable, ["-f", str(directory), str(db)], root, env), directory, 1, "directory source")
-        option = root / "option.f"
-        option.write_text("+define+FEATURE\n", encoding="utf-8")
-        expect_error(run(executable, ["-f", str(option), str(db)], root, env), option, 1, "option")
+        unknown = root / "unknown-option.f"
+        unknown.write_text("+bogus+FEATURE\n", encoding="utf-8")
+        expect_error(run(executable, ["-f", str(unknown), str(db)], root, env), unknown, 1,
+                     "unsupported option")
+        short = root / "short-option.f"
+        short.write_text("-bogus\n", encoding="utf-8")
+        expect_error(run(executable, ["-f", str(short), str(db)], root, env), short, 1,
+                     "unsupported short option")
+        # Options are part of this loader now: +define+ and a nested -f list are
+        # accepted and the sources are still listed in order.
+        options = root / "options.f"
+        options.write_text("+define+FEATURE\n+incdir+sources\n", encoding="utf-8")
+        mixed = root / "mixed-options.f"
+        mixed.write_text("sources/first.sv\n+define+OTHER\n-f options.f\nsources/second.sv\n",
+                         encoding="utf-8")
+        expect_ok(run(executable, ["-f", str(mixed), str(db)], root, env),
+                  [str(first.resolve()), str(second.resolve())], "options in the top list")
         nul = root / "nul.f"
         nul.write_bytes(b"sources/first.sv\nsource\0broken.sv\n")
         expect_error(run(executable, ["-f", str(nul), str(db)], root, env), nul, 2, "NUL")

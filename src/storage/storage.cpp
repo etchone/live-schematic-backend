@@ -104,7 +104,10 @@ private:
 };
 
 // One current schema. Development databases are squashed rather than migrated:
-// any user_version other than 0 (new file) or 8 (this schema) is rejected.
+// any user_version other than 0 (new file) or 9 (this schema) is rejected.
+// Version 9 adds module_declarations, the start-up index of which source file
+// declares which module. from_library marks a `-v` file and is always 0 while
+// the scan only covers ordinary sources.
 // Version 8 splits reset detection by kind and records block enables. A clock
 // domain now says whether its reset is asynchronous (an edge in the event list)
 // or synchronous (a structural reset inside the clocked body), which a sync
@@ -209,6 +212,17 @@ CREATE TABLE logic_block_members (
 );
 CREATE UNIQUE INDEX logic_block_parent ON logic_block_members(member_id) WHERE kind = 'logic_block';
 CREATE INDEX logic_block_members_member ON logic_block_members(kind, member_id);
+-- Which module each ordinary source file declares, as the start-up scan found
+-- it. A file reaches this table only through source_files, so deleting a file
+-- cascades its declarations away. from_library marks a `-v` file and stays 0
+-- while the scan covers ordinary sources only.
+CREATE TABLE module_declarations (
+    file_id INTEGER NOT NULL REFERENCES source_files(id) ON DELETE CASCADE,
+    module_name TEXT NOT NULL,
+    from_library INTEGER NOT NULL DEFAULT 0,
+    PRIMARY KEY (module_name, file_id)
+);
+CREATE INDEX module_declarations_file ON module_declarations(file_id);
 -- One opaque canvas document per module variant. Deliberately no foreign key:
 -- a layout must outlive the analysis rows it was drawn from, so it cannot be
 -- cascaded away when a variant disappears from a reparse. parameters is the
@@ -220,7 +234,7 @@ CREATE TABLE module_layouts (
     updated_at  INTEGER NOT NULL,
     PRIMARY KEY (module_name, parameters)
 );
-PRAGMA user_version = 8;
+PRAGMA user_version = 9;
 )sql";
 
 std::string utf8(const std::filesystem::path& path) {
@@ -306,8 +320,15 @@ Storage::Storage(const std::filesystem::path& database) {
     sql(raw, "PRAGMA foreign_keys = ON");
 }
 
-void Storage::publish(const std::vector<SourceSnapshot>& sources, const std::vector<Module>& modules) {
+void Storage::publish(const std::vector<SourceSnapshot>& sources,
+                      const std::vector<SourceDeclaration>& declarations,
+                      const std::vector<Module>& modules) {
     const auto files = validate(sources, modules);
+    for (const auto& declaration : declarations) {
+        if (!files.count(utf8(declaration.file))) {
+            throw std::runtime_error("declaration for an unknown source file: " + utf8(declaration.file));
+        }
+    }
     auto* db = db_.get();
     Transaction transaction(db, "BEGIN IMMEDIATE");
     Id version;
@@ -316,12 +337,12 @@ void Storage::publish(const std::vector<SourceSnapshot>& sources, const std::vec
         if (!version_row.next()) throw std::runtime_error("SQLite schema version unavailable");
         version = version_row.number(0);
     }
-    // A new file has version 0 and gets the current schema; version 8 already
+    // A new file has version 0 and gets the current schema; version 9 already
     // has it. Anything else is an old or foreign database: refuse before the
     // first write so the transaction rolls back and the file is untouched.
-    if (version != 0 && version != 8) {
+    if (version != 0 && version != 9) {
         throw std::runtime_error("unsupported SQLite schema version: " + std::to_string(version) +
-                                 " (expected 8); delete the database and restart");
+                                 " (expected 9); delete the database and restart");
     }
     if (version == 0) sql(db, schema);
 
@@ -351,6 +372,7 @@ CREATE TEMP TABLE logic_member_saved AS
 )sql");
     sql(db, "DELETE FROM source_files");
     Statement insert_file(db, "INSERT INTO source_files(path,mtime) VALUES(?1,?2)");
+    Statement declared(db, "INSERT OR IGNORE INTO module_declarations(file_id,module_name) VALUES(?1,?2)");
     Statement insert_module(db, R"sql(
 INSERT INTO modules(name,parameters,is_default,file_id,start_line,end_line) VALUES(?1,?2,?3,?4,?5,?6)
 )sql");
@@ -386,6 +408,12 @@ VALUES(?1,?2,?3,?4,?5,?6,NULLIF(?7,''))
     std::map<std::string, Id> file_ids;
     std::map<std::pair<std::string, std::string>, Id> module_ids;
     for (const auto& [path, mtime] : files) file_ids.emplace(path, insert_file.insert(path, mtime));
+    // The start-up scan indexes every ordinary source, whether or not it
+    // declares a module: an empty set is a real result, not a missing one.
+    for (const auto& declaration : declarations) {
+        const auto file = file_ids.at(utf8(declaration.file));
+        for (const auto& module : declaration.modules) declared.insert(file, module);
+    }
     for (const auto& module : modules) {
         const auto& loc = module.source;
         const auto parameters = json(module.parameters).dump();

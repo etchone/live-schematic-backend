@@ -220,7 +220,7 @@ def tables(db):
             "SELECT name FROM sqlite_master WHERE type = 'table'")}
 
 
-VERSION_GUARD = "unsupported SQLite schema version: {version} (expected 8); delete the database and restart"
+VERSION_GUARD = "unsupported SQLite schema version: {version} (expected 9); delete the database and restart"
 GUARDED_TABLES = {"source_files", "modules", "instances", "nets", "module_ports",
                   "net_endpoints", "clock_domains", "functional_blocks", "block_accesses",
                   "logic_blocks", "logic_block_members", "module_layouts"}

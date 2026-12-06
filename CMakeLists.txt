@@ -1,7 +1,7 @@
 cmake_minimum_required(VERSION 3.20)
 project(live_schematic_backend LANGUAGES CXX)
 
-add_library(filelist src/project/filelist.cpp)
+add_library(filelist src/project/filelist.cpp src/project/module_scan.cpp)
 target_include_directories(filelist PUBLIC src)
 target_compile_features(filelist PUBLIC cxx_std_17)
 
