@@ -150,13 +150,13 @@ def test_signals(executable):
         fresh = cwd / "fresh.db"
         with service(executable, cwd, manifest, fresh) as port:
             check_graph(port, fresh, source)
-            expect_version(fresh, 4)
+            expect_version(fresh, 5)
 
         legacy = cwd / "legacy.db"
         with closing(sqlite3.connect(legacy)) as conn, conn:
             conn.executescript((FIXTURES / "signal_schema_v1.sql").read_text(encoding="utf-8"))
-            # The v1 -> v4 migration rebuilds the modules table but preserves nets,
-            # so the injected failure still fires during the publish write.
+            # The v1 -> v5 migration rebuilds the modules table and adds the logic-block
+            # tables but preserves nets, so the injected failure still fires during publish.
             conn.execute("""
                 CREATE TRIGGER fail_migration_import BEFORE INSERT ON nets
                 BEGIN
@@ -173,13 +173,13 @@ def test_signals(executable):
             conn.execute("DROP TRIGGER fail_migration_import")
         with service(executable, cwd, manifest, legacy) as port:
             check_graph(port, legacy, source, migrated=True)
-            expect_version(legacy, 4)
+            expect_version(legacy, 5)
 
         shifted = "// Shift source ranges before reopening the migrated database.\n" + fixture
         source.write_text(shifted, encoding="utf-8")
         with service(executable, cwd, manifest, legacy) as port:
             check_graph(port, legacy, source, offset=1, migrated=True)
-            expect_version(legacy, 4)
+            expect_version(legacy, 5)
         baseline = snapshot(legacy)
         invalid = shifted.replace("assign a = b & c;", "assign a = ;", 1)
         require(invalid != shifted, "malformed syntax fixture must replace the original assign")

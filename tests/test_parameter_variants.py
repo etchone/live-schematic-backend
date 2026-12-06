@@ -72,7 +72,8 @@ TYPED_JSON = '{"D":"16","T":"logic[3:0]","W":"8"}'
 DEFAULT_WIDTHS = {"din": 8, "dout": 16, "tin": 8, "tout": 8}
 NARROW_WIDTHS = {"din": 4, "dout": 8, "tin": 8, "tout": 8}
 TYPED_WIDTHS = {"din": 8, "dout": 16, "tin": 4, "tout": 4}
-MODULE_FIELDS = {"name", "source", "ports", "instances", "nets", "blocks", "domains", "parameters"}
+MODULE_FIELDS = {"name", "source", "ports", "instances", "nets", "blocks", "domains",
+                 "parameters", "logic_blocks"}
 INSTANCE_LAYOUT = {"x": 17, "y": 29}
 NET_LAYOUT = {"points": [[1, 2], [3, 4]]}
 FILE_REPARSE = "/api/reparse/file"
@@ -114,7 +115,7 @@ def check_module(graph, name, parameters, widths, context):
 
 
 def check_schema(db):
-    expect_version(db, 4)
+    expect_version(db, 5)
     with closing(sqlite3.connect(db.as_uri() + "?mode=ro", uri=True)) as conn:
         for table, column, kind in (
             ("modules", "parameters", "TEXT"),

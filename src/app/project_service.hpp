@@ -30,6 +30,20 @@ public:
                           const std::map<std::string, std::string>& parameters = {});
     nlohmann::json module_source(const std::string& name);
     nlohmann::json instance_source(const std::string& module, const std::string& instance);
+    nlohmann::json logic_blocks(const std::string& module,
+                                const std::map<std::string, std::string>& parameters = {});
+    nlohmann::json create_logic_block(const std::string& module,
+                                      const std::map<std::string, std::string>& parameters,
+                                      const nlohmann::json& body);
+    void update_logic_block(const std::string& module,
+                            const std::map<std::string, std::string>& parameters,
+                            const std::string& block, const nlohmann::json& body);
+    void delete_logic_block(const std::string& module,
+                            const std::map<std::string, std::string>& parameters,
+                            const std::string& block);
+    void set_logic_block_members(const std::string& module,
+                                 const std::map<std::string, std::string>& parameters,
+                                 const std::string& block, const nlohmann::json& body);
     void reparse();
     void reparse_file(const std::filesystem::path& file);
 

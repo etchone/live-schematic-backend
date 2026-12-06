@@ -45,6 +45,23 @@ std::string url_decode(const std::string& text) {
     return result;
 }
 
+// Maps a rejected request to its status: invalid input, unknown target, or a
+// conflict with committed state. Any other failure is a server error.
+Rest::Route::Result error_response(Http::ResponseWriter& response, const std::exception& error,
+                                   const char* fallback) {
+    std::cerr << error.what() << '\n';
+    if (const auto* request = dynamic_cast<const RequestError*>(&error)) {
+        const auto code = request->kind == RequestError::Kind::not_found  ? Http::Code::Not_Found
+                          : request->kind == RequestError::Kind::conflict ? Http::Code::Conflict
+                                                                          : Http::Code::Bad_Request;
+        return respond(response, code, {{"error", request->what()}});
+    }
+    if (dynamic_cast<const QueryError*>(&error)) {
+        return respond(response, Http::Code::Bad_Request, {{"error", error.what()}});
+    }
+    return respond(response, Http::Code::Internal_Server_Error, {{"error", fallback}});
+}
+
 template <class Query>
 auto get_route(Query query) {
     return [query](const Rest::Request& request, Http::ResponseWriter response) {
@@ -52,14 +69,46 @@ auto get_route(Query query) {
             const auto result = query(request);
             if (result.is_null()) return respond(response, Http::Code::Not_Found, {{"error", "not found"}});
             return respond(response, Http::Code::Ok, result);
-        } catch (const QueryError& error) {
-            std::cerr << error.what() << '\n';
-            return respond(response, Http::Code::Bad_Request, {{"error", error.what()}});
         } catch (const std::exception& error) {
-            std::cerr << error.what() << '\n';
-            return respond(response, Http::Code::Internal_Server_Error, {{"error", "query failed"}});
+            return error_response(response, error, "query failed");
         }
     };
+}
+
+std::map<std::string, std::string> query_parameters(const Rest::Request& request) {
+    std::map<std::string, std::string> parameters;
+    for (auto it = request.query().parameters_begin(); it != request.query().parameters_end(); ++it) {
+        parameters.emplace(url_decode(it->first), url_decode(it->second));
+    }
+    return parameters;
+}
+
+// A write route parses its JSON object body, applies the change, and maps the
+// outcome. Every write is one SQLite transaction, so a rejected request leaves
+// the committed state unchanged.
+template <class Operation>
+Rest::Route::Result write_route(Http::ResponseWriter& response, const Rest::Request& request,
+                                Http::Code success, Operation operation) {
+    try {
+        const auto body = json::parse(request.body(), nullptr, false);
+        if (!body.is_object()) {
+            return respond(response, Http::Code::Bad_Request, {{"error", "body must be a JSON object"}});
+        }
+        const auto result = operation(body);
+        return respond(response, success, result.is_null() ? json{{"status", "ok"}} : result);
+    } catch (const std::exception& error) {
+        return error_response(response, error, "request failed");
+    }
+}
+
+template <class Operation>
+Rest::Route::Result no_body_route(Http::ResponseWriter& response, Operation operation) {
+    try {
+        operation();
+        return respond(response, Http::Code::Ok, {{"status", "ok"}});
+    } catch (const std::exception& error) {
+        return error_response(response, error, "request failed");
+    }
 }
 
 Rest::Route::Result reparse_error(Http::ResponseWriter& response, const std::exception& error) {
@@ -77,11 +126,7 @@ Rest::Route::Result reparse_error(Http::ResponseWriter& response, const std::exc
 void serve(ProjectService& service, std::uint16_t port) {
     Rest::Router router;
     Rest::Routes::Get(router, "/api/modules/:name", get_route([&service](const Rest::Request& request) {
-        std::map<std::string, std::string> parameters;
-        for (auto it = request.query().parameters_begin(); it != request.query().parameters_end(); ++it) {
-            parameters.emplace(url_decode(it->first), url_decode(it->second));
-        }
-        return service.module(request.param(":name").as<std::string>(), parameters);
+        return service.module(request.param(":name").as<std::string>(), query_parameters(request));
     }));
     Rest::Routes::Get(router, "/api/modules/:name/source", get_route([&service](const Rest::Request& request) {
         return service.module_source(request.param(":name").as<std::string>());
@@ -91,6 +136,43 @@ void serve(ProjectService& service, std::uint16_t port) {
         return service.instance_source(request.param(":name").as<std::string>(),
                                        url_decode(request.param(":instance").as<std::string>()));
     }));
+    Rest::Routes::Get(router, "/api/modules/:name/logic-blocks", get_route([&service](const Rest::Request& request) -> json {
+        // A null list means the module variant is unknown; the shared route
+        // wrapper turns that into 404 like the other module queries.
+        auto blocks = service.logic_blocks(request.param(":name").as<std::string>(), query_parameters(request));
+        if (blocks.is_null()) return nullptr;
+        return json{{"logic_blocks", std::move(blocks)}};
+    }));
+    Rest::Routes::Post(router, "/api/modules/:name/logic-blocks",
+                       [&service](const Rest::Request& request, Http::ResponseWriter response) {
+        return write_route(response, request, Http::Code::Created, [&](const json& body) {
+            return service.create_logic_block(request.param(":name").as<std::string>(),
+                                              query_parameters(request), body);
+        });
+    });
+    Rest::Routes::Patch(router, "/api/modules/:name/logic-blocks/:block",
+                        [&service](const Rest::Request& request, Http::ResponseWriter response) {
+        return write_route(response, request, Http::Code::Ok, [&](const json& body) -> json {
+            service.update_logic_block(request.param(":name").as<std::string>(), query_parameters(request),
+                                       url_decode(request.param(":block").as<std::string>()), body);
+            return nullptr;
+        });
+    });
+    Rest::Routes::Delete(router, "/api/modules/:name/logic-blocks/:block",
+                         [&service](const Rest::Request& request, Http::ResponseWriter response) {
+        return no_body_route(response, [&] {
+            service.delete_logic_block(request.param(":name").as<std::string>(), query_parameters(request),
+                                       url_decode(request.param(":block").as<std::string>()));
+        });
+    });
+    Rest::Routes::Put(router, "/api/modules/:name/logic-blocks/:block/members",
+                      [&service](const Rest::Request& request, Http::ResponseWriter response) {
+        return write_route(response, request, Http::Code::Ok, [&](const json& body) -> json {
+            service.set_logic_block_members(request.param(":name").as<std::string>(), query_parameters(request),
+                                            url_decode(request.param(":block").as<std::string>()), body);
+            return nullptr;
+        });
+    });
     Rest::Routes::Post(router, "/api/reparse", [&service](const Rest::Request& request, Http::ResponseWriter response) {
         if (!request.body().empty()) {
             return respond(response, Http::Code::Bad_Request, {{"error", "request body must be empty"}});

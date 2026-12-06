@@ -73,7 +73,8 @@ require(DUP_CALL != FUNCS, "the duplicate-call fixture must add a second pick ca
 MODULE = "funcs"
 GRAPH = "/api/modules/"
 FILE_REPARSE = "/api/reparse/file"
-MODULE_FIELDS = {"name", "source", "ports", "instances", "nets", "blocks", "domains", "parameters"}
+MODULE_FIELDS = {"name", "source", "ports", "instances", "nets", "blocks", "domains",
+                 "parameters", "logic_blocks"}
 EXPECTED_NETS = {"clk", "a", "b", "y", "z", "state", "g[0].t", "g[1].t"}
 FORBIDDEN_NETS = {"tmp", "sel", "v", "pick", "inner", "outer", "bump", "genf"}
 EXPECTED_KINDS = Counter({"always_comb": 3, "always_ff": 1, "assign": 1})
@@ -374,7 +375,7 @@ def test_extended_subroutines(executable):
         db = cwd / "extras.db"
         with service(executable, cwd, manifest, db) as port:
             check_extras(port, db, source)
-        expect_version(db, 4)
+        expect_version(db, 5)
         require(db.is_file(), "extended subroutine analysis did not create the database")
 
 
@@ -396,7 +397,7 @@ def test_function_access(executable):
                     "single-file reparse published the duplicate-call source")
             check_graph(port, db, source)
             check_missing(port, db)
-        expect_version(db, 4)
+        expect_version(db, 5)
         require(db.is_file(), "function access queries did not create the database")
 
 

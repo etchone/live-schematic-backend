@@ -129,4 +129,38 @@ nlohmann::json ProjectService::instance_source(const std::string& module, const 
     return storage_->instance_source(module, instance);
 }
 
+nlohmann::json ProjectService::logic_blocks(const std::string& module,
+                                            const std::map<std::string, std::string>& parameters) {
+    std::lock_guard lock(mutex_);
+    return storage_->logic_blocks(module, parameters);
+}
+
+nlohmann::json ProjectService::create_logic_block(const std::string& module,
+                                                  const std::map<std::string, std::string>& parameters,
+                                                  const nlohmann::json& body) {
+    std::lock_guard lock(mutex_);
+    return storage_->create_logic_block(module, parameters, body);
+}
+
+void ProjectService::update_logic_block(const std::string& module,
+                                        const std::map<std::string, std::string>& parameters,
+                                        const std::string& block, const nlohmann::json& body) {
+    std::lock_guard lock(mutex_);
+    storage_->update_logic_block(module, parameters, block, body);
+}
+
+void ProjectService::delete_logic_block(const std::string& module,
+                                        const std::map<std::string, std::string>& parameters,
+                                        const std::string& block) {
+    std::lock_guard lock(mutex_);
+    storage_->delete_logic_block(module, parameters, block);
+}
+
+void ProjectService::set_logic_block_members(const std::string& module,
+                                             const std::map<std::string, std::string>& parameters,
+                                             const std::string& block, const nlohmann::json& body) {
+    std::lock_guard lock(mutex_);
+    storage_->set_logic_block_members(module, parameters, block, body);
+}
+
 }  // namespace live_schematic

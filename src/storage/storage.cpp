@@ -1,6 +1,7 @@
 #include "storage/storage.hpp"
 
 #include <algorithm>
+#include <charconv>
 #include <iostream>
 #include <map>
 #include <set>
@@ -84,6 +85,18 @@ private:
     }
     void bind_one(int index, const std::string& value) {
         check(db_, sqlite3_bind_text64(stmt_, index, value.data(), value.size(), SQLITE_TRANSIENT, SQLITE_UTF8));
+    }
+    // A literal or other C string is not a std::string, and json can also be
+    // built from one. Naming the conversion keeps every string call unambiguous.
+    void bind_one(int index, const char* value) { bind_one(index, std::string(value)); }
+    void bind_one(int index, const json& value) {
+        if (value.is_null()) {
+            check(db_, sqlite3_bind_null(stmt_, index));
+        } else if (value.is_number_integer()) {
+            check(db_, sqlite3_bind_int64(stmt_, index, value.get<Id>()));
+        } else {
+            bind_one(index, value.get<std::string>());
+        }
     }
 
     sqlite3* db_;
@@ -173,6 +186,28 @@ ALTER TABLE instances ADD COLUMN target_parameters TEXT NOT NULL DEFAULT '{}';
 PRAGMA user_version = 4;
 )sql";
 
+// Logic blocks and their attribution are authored through REST only. The
+// module variant is the owning scope; members resolve by public object name.
+constexpr auto schema_v5 = R"sql(
+CREATE TABLE logic_blocks (
+    id INTEGER PRIMARY KEY,
+    module_id INTEGER NOT NULL REFERENCES modules(id) ON DELETE CASCADE,
+    name TEXT NOT NULL,
+    parent_id INTEGER REFERENCES logic_blocks(id) ON DELETE SET NULL,
+    layout_json TEXT,
+    UNIQUE(module_id, name)
+);
+CREATE TABLE logic_block_members (
+    logic_block_id INTEGER NOT NULL REFERENCES logic_blocks(id) ON DELETE CASCADE,
+    kind TEXT NOT NULL CHECK (kind IN ('instance', 'block', 'logic_block')),
+    member_id INTEGER NOT NULL,
+    PRIMARY KEY (logic_block_id, kind, member_id)
+);
+CREATE INDEX logic_blocks_parent ON logic_blocks(parent_id);
+CREATE INDEX logic_block_members_member ON logic_block_members(kind, member_id);
+PRAGMA user_version = 5;
+)sql";
+
 std::string utf8(const std::filesystem::path& path) {
     const auto value = path.u8string();
     return {reinterpret_cast<const char*>(value.data()), value.size()};
@@ -260,7 +295,7 @@ void Storage::publish(const std::vector<SourceSnapshot>& sources, const std::vec
         if (!version_row.next()) throw std::runtime_error("SQLite schema version unavailable");
         version = version_row.number(0);
     }
-    if (version < 0 || version > 4) {
+    if (version < 0 || version > 5) {
         throw std::runtime_error("unsupported SQLite schema version: " + std::to_string(version));
     }
     if (version == 0) sql(db, schema);
@@ -280,9 +315,32 @@ CREATE TEMP TABLE net_layout AS
     GROUP BY m.name, n.name;
 CREATE UNIQUE INDEX instance_layout_key ON instance_layout(module, name);
 CREATE UNIQUE INDEX net_layout_key ON net_layout(module, name);
-DELETE FROM source_files;
 )sql");
+    // Logic blocks are authored through REST only, so the analysis never
+    // produces them. Capture them by module variant and public name before the
+    // analysis rows they may reference are dropped, then rebind by name after
+    // the new rows exist; old row ids are never reused.
+    if (version >= 5) sql(db, R"sql(
+CREATE TEMP TABLE logic_block_saved AS
+    SELECT m.name AS module, m.parameters AS parameters, b.name AS name,
+           p.name AS parent, b.layout_json AS layout_json
+    FROM logic_blocks b JOIN modules m ON m.id = b.module_id
+    LEFT JOIN logic_blocks p ON p.id = b.parent_id;
+CREATE TEMP TABLE logic_member_saved AS
+    SELECT m.name AS module, m.parameters AS parameters, b.name AS block, k.kind AS kind,
+           CASE k.kind
+               WHEN 'instance' THEN (SELECT i.name FROM instances i WHERE i.id = k.member_id)
+               WHEN 'block' THEN (SELECT f.name FROM functional_blocks f WHERE f.id = k.member_id)
+               ELSE (SELECT l.name FROM logic_blocks l WHERE l.id = k.member_id)
+           END AS name
+    FROM logic_block_members k
+    JOIN logic_blocks b ON b.id = k.logic_block_id
+    JOIN modules m ON m.id = b.module_id;
+CREATE UNIQUE INDEX logic_block_saved_key ON logic_block_saved(module, parameters, name);
+)sql");
+    sql(db, "DELETE FROM source_files");
     if (version < 4) sql(db, schema_v4);
+    if (version < 5) sql(db, schema_v5);
     Statement insert_file(db, "INSERT INTO source_files(path,mtime) VALUES(?1,?2)");
     Statement insert_module(db, R"sql(
 INSERT INTO modules(name,parameters,is_default,file_id,start_line,end_line) VALUES(?1,?2,?3,?4,?5,?6)
@@ -352,6 +410,39 @@ VALUES(?1,?2,?3,?4,?5,?6,NULLIF(?7,''))
             insert_access.insert(blocks.at(access.block), nets.at(access.net), access.role);
         }
     }
+    if (version >= 5) {
+        // Rebind saved logic blocks onto the new variant rows by (module name,
+        // parameter mapping) and block name. Insert the tree flat first, then
+        // restore parent links, so arbitrary nesting depth needs no ordering.
+        sql(db, R"sql(
+INSERT INTO logic_blocks(module_id,name,parent_id,layout_json)
+SELECT m.id, s.name, NULL, s.layout_json
+FROM logic_block_saved s JOIN modules m ON m.name = s.module AND m.parameters = s.parameters;
+CREATE TEMP TABLE logic_new AS
+    SELECT b.id AS id, b.module_id AS module_id, m.name AS module, m.parameters AS parameters,
+           b.name AS name, s.parent AS parent
+    FROM logic_blocks b JOIN modules m ON m.id = b.module_id
+    JOIN logic_block_saved s ON s.module = m.name AND s.parameters = m.parameters AND s.name = b.name;
+CREATE UNIQUE INDEX logic_new_key ON logic_new(module, parameters, name);
+UPDATE logic_blocks SET parent_id = (
+    SELECT p.id FROM logic_new p, logic_new c
+    WHERE c.id = logic_blocks.id AND p.module_id = c.module_id AND p.name = c.parent)
+WHERE id IN (SELECT id FROM logic_new WHERE parent IS NOT NULL);
+WITH resolved AS (
+    SELECT b.id AS owner, s.kind AS kind,
+           CASE s.kind
+               WHEN 'instance' THEN (SELECT i.id FROM instances i WHERE i.module_id = b.module_id AND i.name = s.name)
+               WHEN 'block' THEN (SELECT f.id FROM functional_blocks f WHERE f.module_id = b.module_id AND f.name = s.name)
+               ELSE (SELECT l.id FROM logic_blocks l WHERE l.module_id = b.module_id AND l.name = s.name)
+           END AS member
+    FROM logic_member_saved s
+    JOIN logic_new b ON b.module = s.module AND b.parameters = s.parameters AND b.name = s.block
+)
+INSERT OR IGNORE INTO logic_block_members(logic_block_id,kind,member_id)
+SELECT owner,kind,member FROM resolved WHERE member IS NOT NULL;
+DROP TABLE logic_block_saved; DROP TABLE logic_member_saved; DROP TABLE logic_new;
+)sql");
+    }
     sql(db, "DROP TABLE instance_layout; DROP TABLE net_layout");
     transaction.commit();
 }
@@ -377,54 +468,10 @@ WHERE m.name = ?1 AND i.name = ?2 ORDER BY m.is_default DESC, i.id LIMIT 1
 
 json Storage::module(const std::string& name,
                      const std::map<std::string, std::string>& parameters) const {
-    struct Variant {
-        Id id;
-        std::map<std::string, std::string> values;
-        bool is_default;
-    };
     auto* db = db_.get();
+    const auto id = variant(name, parameters);
+    if (!id) return nullptr;
     Transaction read(db, "BEGIN");
-    std::vector<Variant> variants;
-    {
-        Statement query(db, "SELECT id,parameters,is_default FROM modules WHERE name = ?1 ORDER BY id");
-        query.bind(name);
-        while (query.next()) {
-            const auto stored = parameter_json(query.text(1));
-            std::map<std::string, std::string> values;
-            for (const auto& [key, value] : stored.items()) {
-                if (value.is_string()) values.emplace(key, value.get<std::string>());
-            }
-            variants.push_back({query.number(0), std::move(values), query.number(2) != 0});
-        }
-    }
-    if (variants.empty()) return nullptr;
-    Id id = 0;
-    if (parameters.empty()) {
-        const auto selected = std::ranges::find_if(variants, [](const Variant& variant) {
-            return variant.is_default;
-        });
-        if (selected == variants.end()) return nullptr;
-        id = selected->id;
-    } else {
-        for (const auto& parameter : parameters) {
-            const auto known = std::ranges::any_of(variants, [&](const Variant& variant) {
-                return variant.values.contains(parameter.first);
-            });
-            if (!known) throw QueryError("unknown module parameter: " + parameter.first);
-        }
-        std::size_t matches = 0;
-        for (const auto& variant : variants) {
-            if (std::ranges::all_of(parameters, [&](const auto& parameter) {
-                    const auto value = variant.values.find(parameter.first);
-                    return value != variant.values.end() && value->second == parameter.second;
-                })) {
-                ++matches;
-                id = variant.id;
-            }
-        }
-        if (matches == 0) return nullptr;
-        if (matches > 1) throw QueryError("ambiguous module parameters: " + name);
-    }
     json source, module_parameters;
     {
         Statement query(db, R"sql(
@@ -521,7 +568,324 @@ WHERE a.block_id = ?1 ORDER BY a.rowid
     read.commit();
     return {{"name", name}, {"parameters", std::move(module_parameters)}, {"source", std::move(source)},
             {"ports", std::move(ports)}, {"instances", std::move(instances)}, {"nets", std::move(nets)},
-            {"blocks", std::move(blocks)}, {"domains", std::move(domains)}};
+            {"blocks", std::move(blocks)}, {"domains", std::move(domains)},
+            {"logic_blocks", logic_block_rows(id)}};
+}
+
+Storage::Id Storage::variant(const std::string& name,
+                             const std::map<std::string, std::string>& parameters) const {
+    struct Candidate {
+        Id id;
+        std::map<std::string, std::string> values;
+        bool is_default;
+    };
+    std::vector<Candidate> candidates;
+    {
+        Statement query(db_.get(), "SELECT id,parameters,is_default FROM modules WHERE name = ?1 ORDER BY id");
+        query.bind(name);
+        while (query.next()) {
+            const auto stored = parameter_json(query.text(1));
+            std::map<std::string, std::string> values;
+            for (const auto& [key, value] : stored.items()) {
+                if (value.is_string()) values.emplace(key, value.get<std::string>());
+            }
+            candidates.push_back({query.number(0), std::move(values), query.number(2) != 0});
+        }
+    }
+    if (candidates.empty()) return 0;
+    if (parameters.empty()) {
+        const auto selected = std::ranges::find_if(candidates, [](const Candidate& candidate) {
+            return candidate.is_default;
+        });
+        return selected == candidates.end() ? 0 : selected->id;
+    }
+    for (const auto& parameter : parameters) {
+        const auto known = std::ranges::any_of(candidates, [&](const Candidate& candidate) {
+            return candidate.values.contains(parameter.first);
+        });
+        if (!known) throw QueryError("unknown module parameter: " + parameter.first);
+    }
+    Id id = 0;
+    std::size_t matches = 0;
+    for (const auto& candidate : candidates) {
+        if (std::ranges::all_of(parameters, [&](const auto& parameter) {
+                const auto value = candidate.values.find(parameter.first);
+                return value != candidate.values.end() && value->second == parameter.second;
+            })) {
+            ++matches;
+            id = candidate.id;
+        }
+    }
+    if (matches == 0) return 0;
+    if (matches > 1) throw QueryError("ambiguous module parameters: " + name);
+    return id;
+}
+
+Storage::Id Storage::logic_block_id(Id module, const std::string& key) const {
+    const auto numeric = !key.empty() && std::ranges::all_of(key, [](char value) {
+        return value >= '0' && value <= '9';
+    });
+    Id id = 0;
+    if (numeric) std::from_chars(key.data(), key.data() + key.size(), id);
+    Statement query(db_.get(), "SELECT id FROM logic_blocks WHERE id = ?1 AND module_id = ?2");
+    if (id) {
+        query.bind(id, module);
+        if (query.next()) return id;
+    }
+    Statement by_name(db_.get(), "SELECT id FROM logic_blocks WHERE name = ?1 AND module_id = ?2");
+    by_name.bind(key, module);
+    return by_name.next() ? by_name.number(0) : 0;
+}
+
+Storage::Id Storage::logic_block_by_name(Id module, const std::string& name) const {
+    Statement query(db_.get(), "SELECT id FROM logic_blocks WHERE module_id = ?1 AND name = ?2");
+    query.bind(module, name);
+    return query.next() ? query.number(0) : 0;
+}
+
+Storage::Id Storage::member_id(Id module, const std::string& kind, const std::string& name) const {
+    const char* statement = kind == "instance"
+                                ? "SELECT id FROM instances WHERE module_id = ?1 AND name = ?2"
+                                : "SELECT id FROM functional_blocks WHERE module_id = ?1 AND name = ?2";
+    Statement query(db_.get(), statement);
+    query.bind(module, name);
+    return query.next() ? query.number(0) : 0;
+}
+
+Storage::Id Storage::parent_id(Id module, const json& value) const {
+    if (value.is_null()) return 0;
+    if (!value.is_number_integer() && !value.is_string()) {
+        throw RequestError(RequestError::Kind::invalid, "parent must be a logic block id, name, or null");
+    }
+    const auto key = value.is_number_integer() ? std::to_string(value.get<Id>()) : value.get<std::string>();
+    const auto id = logic_block_id(module, key);
+    if (!id) throw RequestError(RequestError::Kind::invalid, "parent logic block does not exist");
+    return id;
+}
+
+nlohmann::json Storage::logic_block_rows(Id module) const {
+    json rows = json::array();
+    {
+        Statement query(db_.get(), R"sql(
+SELECT b.id,b.name,b.parent_id,b.layout_json FROM logic_blocks b
+WHERE b.module_id = ?1 ORDER BY b.id
+)sql");
+        query.bind(module);
+        while (query.next()) {
+            rows.push_back({{"id", query.number(0)}, {"name", query.text(1)},
+                            {"parent_id", query.nullable_number(2)},
+                            {"layout", layout(query.text(3), query.text(1))}, {"members", json::array()}});
+        }
+    }
+    std::map<Id, json*> by_id;
+    for (auto& row : rows) by_id.emplace(row["id"].get<Id>(), &row);
+    {
+        Statement query(db_.get(), R"sql(
+SELECT k.logic_block_id,k.kind,
+       CASE k.kind
+           WHEN 'instance' THEN (SELECT i.name FROM instances i WHERE i.id = k.member_id)
+           WHEN 'block' THEN (SELECT f.name FROM functional_blocks f WHERE f.id = k.member_id)
+           ELSE (SELECT l.name FROM logic_blocks l WHERE l.id = k.member_id)
+       END
+FROM logic_block_members k JOIN logic_blocks b ON b.id = k.logic_block_id
+WHERE b.module_id = ?1 ORDER BY k.logic_block_id, k.kind, k.member_id
+)sql");
+        query.bind(module);
+        while (query.next()) {
+            const auto owner = by_id.find(query.number(0));
+            if (owner != by_id.end() && query.nullable_text(2).is_string()) {
+                owner->second->operator[]("members").push_back({{"kind", query.text(1)}, {"name", query.text(2)}});
+            }
+        }
+    }
+    return rows;
+}
+
+nlohmann::json Storage::logic_blocks(const std::string& module,
+                                     const std::map<std::string, std::string>& parameters) const {
+    const auto id = variant(module, parameters);
+    return id ? logic_block_rows(id) : json(nullptr);
+}
+
+nlohmann::json Storage::create_logic_block(const std::string& module,
+                                           const std::map<std::string, std::string>& parameters,
+                                           const json& body) {
+    std::set<std::string> keys;
+    for (const auto& [key, value] : body.items()) {
+        if (key != "name" && key != "parent" && key != "layout") {
+            throw RequestError(RequestError::Kind::invalid, "unknown logic block field: " + key);
+        }
+        keys.insert(key);
+    }
+    if (!keys.count("name") || !body["name"].is_string() || body["name"].get<std::string>().empty()) {
+        throw RequestError(RequestError::Kind::invalid, "logic block name must be a nonempty string");
+    }
+    if (body.contains("layout") && !body["layout"].is_null() && !body["layout"].is_object()) {
+        throw RequestError(RequestError::Kind::invalid, "logic block layout must be an object or null");
+    }
+    const auto& name = body["name"].get_ref<const std::string&>();
+    const auto layout_text = body.contains("layout") && body["layout"].is_object()
+                                 ? json(body["layout"].dump())
+                                 : json(nullptr);
+    Transaction write(db_.get(), "BEGIN IMMEDIATE");
+    const auto module_id = variant(module, parameters);
+    if (!module_id) {
+        throw RequestError(RequestError::Kind::not_found, "module variant not found: " + module);
+    }
+    const auto parent = body.contains("parent") ? parent_id(module_id, body["parent"]) : 0;
+    if (logic_block_by_name(module_id, name)) {
+        throw RequestError(RequestError::Kind::conflict, "logic block already exists: " + name);
+    }
+    if (parent) {
+        Statement query(db_.get(), "SELECT 1 FROM logic_blocks WHERE id = ?1 AND module_id = ?2");
+        query.bind(parent, module_id);
+        if (!query.next()) throw RequestError(RequestError::Kind::invalid, "parent logic block is outside the module");
+    }
+    Statement insert(db_.get(), R"sql(
+INSERT INTO logic_blocks(module_id,name,parent_id,layout_json) VALUES(?1,?2,NULLIF(?3,0),?4)
+)sql");
+    const auto id = insert.insert(module_id, name, parent, layout_text);
+    write.commit();
+    return {{"id", id}, {"name", name}};
+}
+
+void Storage::update_logic_block(const std::string& module,
+                                 const std::map<std::string, std::string>& parameters,
+                                 const std::string& block, const json& body) {
+    Transaction write(db_.get(), "BEGIN IMMEDIATE");
+    const auto module_id = variant(module, parameters);
+    if (!module_id) throw RequestError(RequestError::Kind::not_found, "module variant not found: " + module);
+    const auto id = logic_block_id(module_id, block);
+    if (!id) throw RequestError(RequestError::Kind::not_found, "logic block not found: " + block);
+    for (const auto& [key, value] : body.items()) {
+        if (key != "name" && key != "parent" && key != "layout") {
+            throw RequestError(RequestError::Kind::invalid, "unknown logic block field: " + key);
+        }
+    }
+    if (body.contains("name")) {
+        if (!body["name"].is_string() || body["name"].get<std::string>().empty()) {
+            throw RequestError(RequestError::Kind::invalid, "logic block name must be a nonempty string");
+        }
+        const auto& name = body["name"].get_ref<const std::string&>();
+        const auto existing = logic_block_by_name(module_id, name);
+        if (existing && existing != id) {
+            throw RequestError(RequestError::Kind::conflict, "logic block already exists: " + name);
+        }
+        Statement update(db_.get(), "UPDATE logic_blocks SET name = ?3 WHERE id = ?1 AND module_id = ?2");
+        update.insert(id, module_id, name);
+    }
+    if (body.contains("parent")) {
+        const auto parent = parent_id(module_id, body["parent"]);
+        if (parent == id) throw RequestError(RequestError::Kind::invalid, "a logic block cannot be its own parent");
+        for (auto walk = parent; walk;) {
+            if (walk == id) throw RequestError(RequestError::Kind::invalid, "logic block parent would form a cycle");
+            Statement query(db_.get(), "SELECT parent_id FROM logic_blocks WHERE id = ?1");
+            query.bind(walk);
+            walk = query.next() ? query.number(0) : 0;
+        }
+        Statement update(db_.get(), "UPDATE logic_blocks SET parent_id = NULLIF(?3,0) WHERE id = ?1 AND module_id = ?2");
+        update.insert(id, module_id, parent);
+    }
+    if (body.contains("layout")) {
+        const auto& layout_value = body["layout"];
+        if (!layout_value.is_null() && !layout_value.is_object()) {
+            throw RequestError(RequestError::Kind::invalid, "logic block layout must be an object or null");
+        }
+        Statement update(db_.get(), "UPDATE logic_blocks SET layout_json = ?3 WHERE id = ?1 AND module_id = ?2");
+        update.insert(id, module_id, layout_value.is_object() ? json(layout_value.dump()) : json(nullptr));
+    }
+    write.commit();
+}
+
+void Storage::delete_logic_block(const std::string& module,
+                                 const std::map<std::string, std::string>& parameters,
+                                 const std::string& block) {
+    Transaction write(db_.get(), "BEGIN IMMEDIATE");
+    const auto module_id = variant(module, parameters);
+    if (!module_id) throw RequestError(RequestError::Kind::not_found, "module variant not found: " + module);
+    const auto id = logic_block_id(module_id, block);
+    if (!id) throw RequestError(RequestError::Kind::not_found, "logic block not found: " + block);
+    Id parent = 0;
+    {
+        Statement query(db_.get(), "SELECT parent_id FROM logic_blocks WHERE id = ?1");
+        query.bind(id);
+        if (query.next()) parent = query.number(0);
+    }
+    {
+        // Children move up to the deleted block's parent; its own member rows
+        // cascade, and member rows that point at it are removed explicitly
+        // because member_id is a polymorphic reference.
+        Statement promote(db_.get(), "UPDATE logic_blocks SET parent_id = NULLIF(?2,0) WHERE parent_id = ?1");
+        promote.insert(id, parent);
+        Statement detach(db_.get(), "DELETE FROM logic_block_members WHERE kind = 'logic_block' AND member_id = ?1");
+        detach.insert(id);
+        Statement remove(db_.get(), "DELETE FROM logic_blocks WHERE id = ?1 AND module_id = ?2");
+        remove.insert(id, module_id);
+    }
+    write.commit();
+}
+
+void Storage::set_logic_block_members(const std::string& module,
+                                      const std::map<std::string, std::string>& parameters,
+                                      const std::string& block, const json& body) {
+    if (!body.contains("members") || !body["members"].is_array()) {
+        throw RequestError(RequestError::Kind::invalid, "body must contain a members array");
+    }
+    for (const auto& [key, value] : body.items()) {
+        if (key != "members") throw RequestError(RequestError::Kind::invalid, "unknown membership field: " + key);
+    }
+    Transaction write(db_.get(), "BEGIN IMMEDIATE");
+    const auto module_id = variant(module, parameters);
+    if (!module_id) throw RequestError(RequestError::Kind::not_found, "module variant not found: " + module);
+    const auto id = logic_block_id(module_id, block);
+    if (!id) throw RequestError(RequestError::Kind::not_found, "logic block not found: " + block);
+    std::set<std::pair<std::string, Id>> members;
+    for (const auto& member : body["members"]) {
+        // A member is exactly {"kind","name"}; anything else is a client error.
+        if (!member.is_object() || member.size() != 2 || !member.contains("kind") ||
+            !member.contains("name") || !member["kind"].is_string() || !member["name"].is_string()) {
+            throw RequestError(RequestError::Kind::invalid,
+                               "each member must be an object with exactly kind and name");
+        }
+        const auto& kind = member["kind"].get_ref<const std::string&>();
+        const auto& name = member["name"].get_ref<const std::string&>();
+        if (name.empty()) {
+            throw RequestError(RequestError::Kind::invalid, "member name must be a nonempty string");
+        }
+        if (kind != "instance" && kind != "block" && kind != "logic_block") {
+            throw RequestError(RequestError::Kind::invalid, "unknown member kind: " + kind);
+        }
+        Id member_key;
+        if (kind == "logic_block") {
+            member_key = logic_block_by_name(module_id, name);
+            if (!member_key) throw RequestError(RequestError::Kind::invalid, "unknown logic block member: " + name);
+            // Ownership must stay acyclic: the edited block may not own itself
+            // or any of its ancestors, so its own parent chain may not contain
+            // the member. A descendant is a valid member.
+            for (auto walk = id; walk;) {
+                if (walk == member_key) {
+                    throw RequestError(RequestError::Kind::invalid,
+                                       "a logic block cannot own itself or an ancestor: " + name);
+                }
+                Statement query(db_.get(), "SELECT parent_id FROM logic_blocks WHERE id = ?1");
+                query.bind(walk);
+                walk = query.next() ? query.number(0) : 0;
+            }
+        } else {
+            member_key = member_id(module_id, kind, name);
+            if (!member_key) throw RequestError(RequestError::Kind::invalid, "unknown " + kind + " member: " + name);
+        }
+        if (!members.emplace(kind, member_key).second) {
+            throw RequestError(RequestError::Kind::invalid, "duplicate member: " + name);
+        }
+    }
+    {
+        Statement remove(db_.get(), "DELETE FROM logic_block_members WHERE logic_block_id = ?1");
+        remove.insert(id);
+        Statement insert(db_.get(), "INSERT INTO logic_block_members(logic_block_id,kind,member_id) VALUES(?1,?2,?3)");
+        for (const auto& [kind, member_key] : members) insert.insert(id, kind, member_key);
+    }
+    write.commit();
 }
 
 }  // namespace live_schematic
