@@ -26,14 +26,19 @@ struct Instance {
 struct Endpoint { std::string net, instance, port, role; };
 
 // A block's domain references ClockDomain::id, or is empty for combinational logic.
+// enables names the input ports that gate the block, in source order.
 struct FunctionalBlock {
     std::string name, kind;
     SourceRange source;
     std::string domain;
+    std::vector<std::string> enables;
 };
 struct BlockAccess { std::string block, net, role; };
-// reset and reset_edge are empty for a clock-only domain.
-struct ClockDomain { std::string id, clock, edge, reset, reset_edge; };
+// reset, reset_kind, and reset_edge are empty for a clock-only domain.
+// reset_kind is "async" when the reset is an edge in the event list and "sync"
+// when it is a structural reset inside the clocked body; only an async domain
+// reports the reset edge, since a sync reset has no reliable polarity.
+struct ClockDomain { std::string id, clock, edge, reset, reset_edge, reset_kind; };
 
 struct Module {
     std::string name;

@@ -312,6 +312,7 @@ def test_block_ids(executable):
                 check_source(after[kind]["source"], db, source, *edited_lines, f"reparsed {kind} source")
                 equal(after[kind]["name"], before[kind]["name"], f"stable {kind} identifier")
                 equal(after[kind]["accesses"], before[kind]["accesses"], f"stable {kind} accesses")
+                equal(after[kind]["enables"], before[kind]["enables"], f"stable {kind} enables")
 
 
 def main():

@@ -1,12 +1,22 @@
 #include "slang_blocks.hpp"
 
 #include <slang/ast/ASTVisitor.h>
+#include <slang/ast/EvalContext.h>
+#include <slang/ast/expressions/AssignmentExpressions.h>
+#include <slang/ast/expressions/ConversionExpression.h>
+#include <slang/ast/expressions/OperatorExpressions.h>
+#include <slang/ast/expressions/SelectExpressions.h>
 #include <slang/ast/symbols/BlockSymbols.h>
+#include <slang/ast/symbols/ParameterSymbols.h>
 #include <slang/syntax/AllSyntax.h>
 
+#include <algorithm>
 #include <cstdint>
+#include <ranges>
+#include <string>
 #include <unordered_map>
 #include <unordered_set>
+#include <vector>
 
 namespace live_schematic {
 namespace {
@@ -25,17 +35,35 @@ const Expression& without_conversion(const Expression& expr) {
     return *value;
 }
 
+// Collects the assignments of a statement tree: a reset branch is judged by the
+// targets it assigns, wherever those assignments sit.
+class AssignmentCollector : public ASTVisitor<AssignmentCollector, VisitFlags::AllGood> {
+public:
+    std::vector<const AssignmentExpression*> assignments;
+
+    void handle(const ValueExpressionBase&) {}
+
+    void handle(const AssignmentExpression& expr) { assignments.push_back(&expr); }
+};
+
+// A conditional whose condition must not count as a data read. Only a
+// synchronous reset or an enable is removed from the reads; an asynchronous
+// reset keeps its condition in the block's reads, as it always has.
+struct SkippedGuard {
+    const ConditionalStatement* guard = nullptr;
+};
+
 struct AccessVisitor : ASTVisitor<AccessVisitor, VisitFlags::AllGood> {
     const Names& signals;
-    const ConditionalStatement* reset_guard;
+    const std::vector<SkippedGuard>& guards;
     const std::string& block;
     std::vector<BlockAccess>& accesses;
     Symbols reads, writes;
     std::unordered_set<const SubroutineSymbol*> called;
 
-    AccessVisitor(const Names& signals, const ConditionalStatement* reset_guard,
+    AccessVisitor(const Names& signals, const std::vector<SkippedGuard>& guards,
                   const std::string& block, std::vector<BlockAccess>& accesses)
-        : signals(signals), reset_guard(reset_guard), block(block), accesses(accesses) {}
+        : signals(signals), guards(guards), block(block), accesses(accesses) {}
 
     void record(const Symbol& symbol, bool write) {
         auto& seen = write ? writes : reads;
@@ -123,7 +151,15 @@ struct AccessVisitor : ASTVisitor<AccessVisitor, VisitFlags::AllGood> {
     }
 
     void handle(const ConditionalStatement& stmt) {
-        if (&stmt != reset_guard) stmt.visitExprs(*this);
+        for (const auto& skipped : guards) {
+            if (skipped.guard == &stmt) {
+                // The control condition is not a data read, but anything else
+                // the statements mention still is.
+                stmt.visitStmts(*this);
+                return;
+            }
+        }
+        stmt.visitExprs(*this);
         stmt.visitStmts(*this);
     }
 
@@ -160,67 +196,220 @@ const Statement& leading_statement(const Statement& stmt) {
     return stmt;
 }
 
+// The conditional statement that opens a statement, or null when it does not
+// start with one. A guard condition is always exactly one simple expression,
+// never a pattern match; anything else is left to the ordinary reads.
+const ConditionalStatement* guard_of(const Statement& stmt) {
+    const auto* guard = stmt.as_if<ConditionalStatement>();
+    if (!guard || guard->conditions.size() != 1 || guard->conditions.front().pattern) return nullptr;
+    return guard;
+}
+
+// The first conditional statement a statement list holds, skipping any plain
+// statements before it. A reset's else branch may do work before testing its
+// enable, as in `else begin r <= 1'b1; if (en) ...` end.
+const ConditionalStatement* first_conditional(const Statement& stmt) {
+    if (const auto* guard = guard_of(stmt)) return guard;
+    if (const auto* block = stmt.as_if<BlockStatement>()) return first_conditional(block->body);
+    if (const auto* list = stmt.as_if<StatementList>()) {
+        for (const auto* item : list->list) {
+            if (const auto* guard = first_conditional(*item)) return guard;
+        }
+    }
+    return nullptr;
+}
+
+const ConditionalStatement* leading_guard(const Statement& stmt) {
+    return first_conditional(stmt);
+}
+
+const Expression& guard_condition(const ConditionalStatement& guard) {
+    return without_conversion(*guard.conditions.front().expr);
+}
+
+// The expression is a single net or its logical negation. Anything wider, such
+// as `a && b`, cannot be a reset or an enable.
+const Symbol* simple_net(const Expression& expr, const Names& signals) {
+    const auto& value = without_conversion(expr);
+    const auto* negation = value.as_if<UnaryExpression>();
+    const auto& operand = negation && negation->op == UnaryOperator::LogicalNot
+                              ? without_conversion(negation->operand())
+                              : value;
+    const auto* reference = operand.as_if<ValueExpressionBase>();
+    return reference && signals.contains(&reference->symbol) ? &reference->symbol : nullptr;
+}
+
+// A reset or an enable is a controlling input of the block, so an internal
+// register or a wire used as a condition is never one.
+const Symbol* control_signal(const ConditionalStatement& guard, const Names& signals,
+                             const Symbols& inputs) {
+    const auto* signal = simple_net(guard_condition(guard), signals);
+    return signal && inputs.contains(signal) ? signal : nullptr;
+}
+
 struct Event {
     const Symbol* signal = nullptr;
     std::string_view edge;
 };
 
-const Symbol* simple_signal(const Expression& expr) {
-    const auto* value = without_conversion(expr).as_if<ValueExpressionBase>();
-    return value ? &value->symbol : nullptr;
-}
-
+// The edge event of one timing control, which must be a plain edge on a module
+// net with no if-guard of its own.
 Event edge_event(const TimingControl& timing, const Names& signals) {
     const auto* event = timing.as_if<SignalEventControl>();
     if (!event || event->iffCondition) return {};
-    const auto* signal = simple_signal(event->expr);
-    if (!signal || !signals.contains(signal)) return {};
+    const auto* signal = simple_net(event->expr, signals);
+    if (!signal) return {};
     if (event->edge == EdgeKind::PosEdge) return {signal, "posedge"};
     if (event->edge == EdgeKind::NegEdge) return {signal, "negedge"};
     return {};
 }
 
-const ConditionalStatement* match_reset(const Statement& stmt, const Event& event) {
-    const auto* guard = leading_statement(stmt).as_if<ConditionalStatement>();
-    if (!guard || guard->conditions.size() != 1 || guard->conditions.front().pattern) return nullptr;
-    const auto& pred = without_conversion(*guard->conditions.front().expr);
-    if (event.edge == "negedge") {
-        const auto* negation = pred.as_if<UnaryExpression>();
-        return negation && negation->op == UnaryOperator::LogicalNot &&
-                       simple_signal(negation->operand()) == event.signal ? guard : nullptr;
-    }
-    return simple_signal(pred) == event.signal ? guard : nullptr;
+// The asynchronous reset guard names the reset signal on its own or negated.
+bool guard_matches(const ConditionalStatement* guard, const Event& event, const Names& signals) {
+    return guard && guard->conditions.size() == 1 && !guard->conditions.front().pattern &&
+           simple_net(guard_condition(*guard), signals) == event.signal;
 }
 
-std::pair<ClockDomain, const ConditionalStatement*> domain_for(const Statement& stmt,
-                                                               const Names& signals) {
+// The value assigned by a branch that resets targets: an integer or fill
+// literal ('0, '1, 'x, 'z), a parameter, or any other constant expression.
+// A target's element or range bounds must be constant as well.
+bool constant_value(const Expression& expr, const ASTContext& context) {
+    const auto& value = without_conversion(expr);
+    switch (value.kind) {
+        case ExpressionKind::IntegerLiteral:
+        case ExpressionKind::UnbasedUnsizedIntegerLiteral:
+            return true;
+        case ExpressionKind::ElementSelect: {
+            const auto& select = value.as<ElementSelectExpression>();
+            return constant_value(select.selector(), context) && constant_value(select.value(), context);
+        }
+        case ExpressionKind::RangeSelect: {
+            const auto& select = value.as<RangeSelectExpression>();
+            EvalContext eval(context);
+            return select.left().eval(eval) && select.right().eval(eval) &&
+                   constant_value(select.value(), context);
+        }
+        default:
+            break;
+    }
+    EvalContext eval(context);
+    const auto folded = value.eval(eval);
+    return folded && folded.isInteger();
+}
+
+// A reset branch assigns a constant to every target it names, and names at
+// least one. A compound assignment's right-hand side is the old target value,
+// so it never resets.
+bool constant_branch(const Statement& branch, const ASTContext& context) {
+    AssignmentCollector collector;
+    branch.visit(collector);
+    return !collector.assignments.empty() &&
+           std::ranges::all_of(collector.assignments, [&](const AssignmentExpression* assign) {
+               return !assign->isCompound() && constant_value(assign->right(), context);
+           });
+}
+
+// What one procedural block contributes besides its accesses: the clock domain
+// with its reset kind, the enables in source order, and the guards whose
+// conditions are control inputs rather than data reads.
+struct Process {
+    ClockDomain domain;
+    std::vector<std::string> enables;
+    std::vector<SkippedGuard> guards;
+
+    void skip(const ConditionalStatement& guard) { guards.push_back(SkippedGuard{&guard}); }
+
+    // A block can be enabled by more than one condition, so the first
+    // appearance keeps its place and repeats are dropped.
+    void enable(const ConditionalStatement& guard, const Symbol* signal, const Names& signals) {
+        skip(guard);
+        auto name = signals.at(signal);
+        if (std::ranges::find(enables, name) == enables.end()) enables.push_back(std::move(name));
+    }
+};
+
+// A block with a reset is enabled by the leading conditional of the reset's else
+// branch, which may be absent or do something else first. Consecutive enable
+// guards nest, so the leading conditional of each one's if branch continues the
+// chain: `else if (en) if (en2) ...` yields both, in source order.
+void add_reset_enables(const ConditionalStatement& reset_guard, const Symbol* reset, const Names& signals,
+                       const Symbols& inputs, Process& process) {
+    const auto* enable = reset_guard.ifFalse ? leading_guard(*reset_guard.ifFalse) : nullptr;
+    while (enable) {
+        const auto* signal = control_signal(*enable, signals, inputs);
+        if (!signal || signal == reset) return;
+        process.enable(*enable, signal, signals);
+        enable = leading_guard(enable->ifTrue);
+    }
+}
+
+// A body that opens with a conditional on an input control signal whose then
+// branch assigns only constants is a synchronous reset. It has no reliable edge
+// polarity, so the domain records "sync" instead of an edge.
+bool match_sync_reset(const Statement& body, const Scope& scope, const Names& signals,
+                      const Symbols& inputs, Process& process) {
+    const auto* guard = leading_guard(body);
+    if (!guard) return false;
+    const auto* signal = control_signal(*guard, signals, inputs);
+    if (!signal) return false;
+    const auto context = ASTContext(scope, LookupLocation::max);
+    if (!constant_branch(guard->ifTrue, context)) return false;
+    process.domain.reset = signals.at(signal);
+    process.domain.reset_kind = "sync";
+    process.skip(*guard);
+    // A sync reset takes its enable from its else branch just like an
+    // asynchronous one, at the same position.
+    add_reset_enables(*guard, signal, signals, inputs, process);
+    return true;
+}
+
+// The domain of one procedural body, or an empty one when it is not clocked.
+// Combinational bodies never take part.
+Process process_for(const Statement& stmt, const Scope& scope, const Names& signals,
+                    const Symbols& inputs) {
     const auto* timed = leading_statement(stmt).as_if<TimedStatement>();
-    if (!timed) return {};
+    Process process;
+    if (!timed) return process;
     Event clock, reset;
-    const ConditionalStatement* guard = nullptr;
     if (const auto* list = timed->timing.as_if<EventListControl>()) {
+        // An asynchronous reset is a second edge event whose level guard wraps
+        // the body; any other event count is not a clocked block.
         if (list->events.size() != 2) return {};
         clock = edge_event(*list->events[0], signals);
         reset = edge_event(*list->events[1], signals);
         if (!clock.signal || !reset.signal || clock.signal == reset.signal) return {};
-        guard = match_reset(timed->stmt, reset);
-        if (!guard) {
+        const auto* guard = leading_guard(timed->stmt);
+        if (!guard_matches(guard, reset, signals)) {
             std::swap(clock, reset);
-            guard = match_reset(timed->stmt, reset);
+            if (!guard_matches(guard, reset, signals)) return {};
         }
-        if (!guard) return {};
+        process.domain.reset = signals.at(reset.signal);
+        process.domain.reset_edge = reset.edge;
+        process.domain.reset_kind = "async";
+        // The reset condition is a control input, not a data read, exactly as
+        // before; the enable inside its else branch is removed the same way.
+        process.skip(*guard);
+        add_reset_enables(*guard, reset.signal, signals, inputs, process);
+        process.domain.id = signals.at(clock.signal) + ':' + std::string(clock.edge) + ':' +
+                            process.domain.reset + ':' + process.domain.reset_edge;
     } else {
         clock = edge_event(timed->timing, signals);
         if (!clock.signal) return {};
+        // A sync reset comes first; a body without one may still open with an
+        // enable, which is a control input but never a domain.
+        if (!match_sync_reset(timed->stmt, scope, signals, inputs, process)) {
+            const auto* enable = leading_guard(timed->stmt);
+            const auto* signal = enable ? control_signal(*enable, signals, inputs) : nullptr;
+            if (signal) process.enable(*enable, signal, signals);
+        }
+        process.domain.id = signals.at(clock.signal) + ':' + std::string(clock.edge);
+        if (!process.domain.reset.empty()) {
+            process.domain.id += ':' + process.domain.reset + ':' + process.domain.reset_kind;
+        }
     }
-    ClockDomain domain{{}, signals.at(clock.signal), std::string(clock.edge), {}, {}};
-    domain.id = domain.clock + ':' + domain.edge;
-    if (reset.signal) {
-        domain.reset = signals.at(reset.signal);
-        domain.reset_edge = reset.edge;
-        domain.id += ':' + domain.reset + ':' + domain.reset_edge;
-    }
-    return {std::move(domain), guard};
+    process.domain.clock = signals.at(clock.signal);
+    process.domain.edge = std::string(clock.edge);
+    return process;
 }
 
 std::uint64_t token_hash(const SyntaxNode& syntax) {
@@ -251,7 +440,7 @@ void walk_generate(const Scope& scope, Visit&& visit) {
 
 }  // namespace
 
-void append_blocks(const InstanceBodySymbol& body, const Names& signals,
+void append_blocks(const InstanceBodySymbol& body, const Names& signals, const Symbols& inputs,
                    const slang::SourceManager& sources, Module& module) {
     std::unordered_map<std::string, unsigned> names;
     std::unordered_set<std::string> domains;
@@ -274,19 +463,21 @@ void append_blocks(const InstanceBodySymbol& body, const Names& signals,
         }
         if (kind.empty()) return;
 
-        auto [domain, guard] = process ? domain_for(process->getBody(), signals)
-                                       : std::pair<ClockDomain, const ConditionalStatement*>{};
-        if (!domain.id.empty() && domains.insert(domain.id).second) module.domains.push_back(domain);
+        Process controls;
+        if (process) controls = process_for(process->getBody(), body, signals, inputs);
+        if (!controls.domain.id.empty() && domains.insert(controls.domain.id).second) {
+            module.domains.push_back(controls.domain);
+        }
 
         // Identical syntax in repeated generate iterations is told apart by
         // appearance order, in the same way as module-level blocks.
         auto name = std::string(kind) + '@' + std::to_string(token_hash(*syntax));
         if (const auto ordinal = ++names[name]; ordinal > 1) name += ':' + std::to_string(ordinal);
         module.blocks.push_back({name, std::string(kind), source_range(location->sourceRange(), sources),
-                                 std::move(domain.id)});
+                                 controls.domain.id, std::move(controls.enables)});
 
         // This includes assertions inside an always block and actual arguments at call sites.
-        AccessVisitor accesses(signals, guard, name, module.accesses);
+        AccessVisitor accesses(signals, controls.guards, name, module.accesses);
         if (process) process->getBody().visit(accesses);
         else assignment->getAssignment().visit(accesses);
     });

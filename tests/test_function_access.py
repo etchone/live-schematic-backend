@@ -164,6 +164,12 @@ def source_mtimes(db):
         db, "SELECT path, mtime FROM source_files")}
 
 
+def check_no_enables(block, context):
+    """A block that recognizes no control input publishes no enable."""
+    require(isinstance(block["enables"], list), f"{context} enables must be an array")
+    equal(block["enables"], [], f"{context} enables")
+
+
 def access_counter(block):
     rows = block["accesses"]
     require(isinstance(rows, list), f"{block['name']} accesses must be an array")
@@ -213,8 +219,11 @@ def check_domains(graph, nets):
     require(isinstance(domains, list), "domains must be an array")
     equal(len(domains), 1, "clock domain total")
     row = domains[0]
-    equal((row["id"], row["clock"], row["edge"], row["reset"], row["reset_edge"]),
-          ("clk:posedge", "clk", "posedge", None, None), "clk:posedge domain shape")
+    equal(set(row), {"id", "clock", "edge", "reset", "reset_kind", "reset_edge"},
+          "clk:posedge domain fields")
+    equal((row["id"], row["clock"], row["edge"], row["reset"], row["reset_kind"],
+           row["reset_edge"]),
+          ("clk:posedge", "clk", "posedge", None, None, None), "clk:posedge domain shape")
     require(row["clock"] in nets, "the clock domain references a published net")
     return row
 
@@ -239,10 +248,13 @@ def check_blocks(db, source, graph):
     for block in blocks:
         require(re.fullmatch(rf"{block['kind']}@\d+(?::\d+)?", block["name"]),
                 f"unexpected {block['kind']} block name {block['name']!r}")
+        equal(set(block), {"name", "kind", "source", "domain_id", "enables", "accesses"},
+              f"{block['name']} block fields")
 
     comb = locate(blocks, "always_comb", MODULE_COMB, 1, "module always_comb")
     check_source(comb[0]["source"], db, source, *MODULE_COMB, "module always_comb source")
     equal(comb[0]["domain_id"], None, "module always_comb has no clock domain")
+    check_no_enables(comb[0], "module always_comb")
     equal(access_counter(comb[0]), MODULE_COMB_ACCESSES,
           "module always_comb records the called function body")
     equal(len(comb[0]["accesses"]), 3, "module always_comb access count")
@@ -250,12 +262,14 @@ def check_blocks(db, source, graph):
     ff = locate(blocks, "always_ff", ALWAYS_FF, 1, "module always_ff")
     check_source(ff[0]["source"], db, source, *ALWAYS_FF, "module always_ff source")
     equal(ff[0]["domain_id"], "clk:posedge", "module always_ff clock domain")
+    check_no_enables(ff[0], "module always_ff")
     equal(access_counter(ff[0]), ALWAYS_FF_ACCESSES,
           "module always_ff records the called function body")
 
     assign = locate(blocks, "assign", ASSIGN, 1, "module assign")
     check_source(assign[0]["source"], db, source, *ASSIGN, "module assign source")
     equal(assign[0]["domain_id"], None, "module assign has no clock domain")
+    check_no_enables(assign[0], "module assign")
     equal(access_counter(assign[0]), ASSIGN_ACCESSES,
           "module assign records nested called function bodies")
 
@@ -342,12 +356,15 @@ def check_extras(port, db, source):
     ff = locate(blocks, "always_ff", EXTRAS_FF, 1, "extras always_ff")
     check_source(ff[0]["source"], db, source, *EXTRAS_FF, "extras always_ff source")
     equal(ff[0]["domain_id"], "clk:posedge", "extras always_ff clock domain")
+    # The always_ff body opens with `apply(a)`, not a condition: no enable.
+    check_no_enables(ff[0], "extras always_ff")
     equal(access_counter(ff[0]), EXTRAS_FF_ACCESSES,
           "extras always_ff records task, recursive function, and system call arguments")
 
     comb = locate(blocks, "always_comb", EXTRAS_COMB, 1, "extras always_comb")
     check_source(comb[0]["source"], db, source, *EXTRAS_COMB, "extras always_comb source")
     equal(comb[0]["domain_id"], None, "extras always_comb has no clock domain")
+    check_no_enables(comb[0], "extras always_comb")
     equal(access_counter(comb[0]), EXTRAS_COMB_ACCESSES, "extras always_comb accesses")
 
     check_database_rows(db, EXTRAS_MODULE, 2, 9)
@@ -376,7 +393,7 @@ def test_extended_subroutines(executable):
         db = cwd / "extras.db"
         with service(executable, cwd, manifest, db) as port:
             check_extras(port, db, source)
-        expect_version(db, 7)
+        expect_version(db, 8)
         require(db.is_file(), "extended subroutine analysis did not create the database")
 
 
@@ -398,7 +415,7 @@ def test_function_access(executable):
                     "single-file reparse published the duplicate-call source")
             check_graph(port, db, source)
             check_missing(port, db)
-        expect_version(db, 7)
+        expect_version(db, 8)
         require(db.is_file(), "function access queries did not create the database")
 
 

@@ -131,7 +131,7 @@ def stored_parameters(db, module, parameters):
 
 def expect_version(db):
     with closing(sqlite3.connect(db.as_uri() + "?mode=ro", uri=True)) as conn:
-        equal(conn.execute("PRAGMA user_version").fetchone(), (7,), "SQLite schema version")
+        equal(conn.execute("PRAGMA user_version").fetchone(), (8,), "SQLite schema version")
         equal(conn.execute("PRAGMA foreign_key_check").fetchall(), [], "SQLite foreign keys")
         columns = {row[1]: row for row in conn.execute("PRAGMA table_info(module_layouts)")}
         equal(set(columns), {"module_name", "parameters", "layout_json", "updated_at"},
@@ -233,7 +233,7 @@ def analysis_state(db):
 
 
 def check_schema(db):
-    """Contract storage structure: version 7, the new table, the removed columns."""
+    """Contract storage structure: version 8, the new tables, the removed columns."""
     expect_version(db)
     equal(variants(db, "leaf"), [NARROW_JSON, DEFAULT_JSON],
           "the fixture publishes the W=4 then the default W=8 leaf variant")

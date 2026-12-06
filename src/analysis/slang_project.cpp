@@ -211,10 +211,23 @@ Module build_module(const InstanceBodySymbol& body, const slang::SourceManager& 
         names.emplace(&symbol, name);
         module.nets.push_back(net(symbol.as<ValueSymbol>(), std::move(name)));
     });
+    // Reset and enable candidates must be an input port, so the symbols behind
+    // each input port are collected along with the net names: an internal
+    // register used as a condition is never a control signal.
+    std::unordered_set<const Symbol*> inputs;
     for (const auto* symbol : body.getPortList()) {
         if (symbol->kind != SymbolKind::Port || symbol->name.empty()) continue;
         const auto& port = symbol->as<PortSymbol>();
         module.ports.push_back({std::string(port.name), direction(port.direction)});
+        if (port.direction == ArgumentDirection::In) {
+            // A simple port names its internal net directly; an expression port
+            // contributes every net its expression references.
+            if (port.internalSymbol) inputs.insert(port.internalSymbol);
+            if (const auto* expr = port.getInternalExpr()) {
+                expr->visitSymbolReferences(
+                    [&](const Expression&, const Symbol& referenced) { inputs.insert(&referenced); });
+            }
+        }
         if (nets.insert(std::string(port.name)).second) {
             module.nets.push_back({std::string(port.name), port.getType().toString(), bit_width(port.getType())});
         }
@@ -235,7 +248,7 @@ Module build_module(const InstanceBodySymbol& body, const slang::SourceManager& 
             }
         }
     });
-    append_blocks(body, names, sources, module);
+    append_blocks(body, names, inputs, sources, module);
     return module;
 }
 

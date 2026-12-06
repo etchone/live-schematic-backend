@@ -104,7 +104,13 @@ private:
 };
 
 // One current schema. Development databases are squashed rather than migrated:
-// any user_version other than 0 (new file) or 7 (this schema) is rejected.
+// any user_version other than 0 (new file) or 8 (this schema) is rejected.
+// Version 8 splits reset detection by kind and records block enables. A clock
+// domain now says whether its reset is asynchronous (an edge in the event list)
+// or synchronous (a structural reset inside the clocked body), which a sync
+// domain keeps as null reset_edge; block_enables names the input ports that gate
+// a block separately from its data reads, because block_accesses.role is
+// restricted to read and write.
 // Version 7 made a layout the whole-canvas document of one module variant: it
 // lives in module_layouts, is opaque to the backend, and carries no foreign
 // key, so reparse neither reads nor rewrites it and a variant that disappears
@@ -157,7 +163,13 @@ CREATE INDEX endpoints_instance ON net_endpoints(instance_id);
 CREATE TABLE clock_domains (
     id TEXT NOT NULL, module_id INTEGER NOT NULL REFERENCES modules(id) ON DELETE CASCADE,
     clock TEXT NOT NULL, edge TEXT NOT NULL, reset TEXT, reset_edge TEXT,
-    PRIMARY KEY(module_id, id), CHECK ((reset IS NULL) = (reset_edge IS NULL))
+    reset_kind TEXT CHECK (reset_kind IN ('sync', 'async')),
+    PRIMARY KEY(module_id, id),
+    -- reset and reset_kind are set together; only an asynchronous reset has an
+    -- edge, since a synchronous one carries no reliable polarity.
+    CHECK ((reset IS NULL) = (reset_kind IS NULL)),
+    CHECK (reset_kind IS NOT 'async' OR reset_edge IS NOT NULL),
+    CHECK (reset_kind IS NOT 'sync' OR reset_edge IS NULL)
 );
 CREATE TABLE functional_blocks (
     id INTEGER PRIMARY KEY, module_id INTEGER NOT NULL REFERENCES modules(id) ON DELETE CASCADE,
@@ -174,6 +186,15 @@ CREATE TABLE block_accesses (
     PRIMARY KEY(block_id, net_id, role)
 );
 CREATE INDEX block_accesses_net ON block_accesses(net_id);
+-- The input ports that gate a block, in source order. Deliberately a separate
+-- table: an enable is not a data access and block_accesses.role rejects it.
+CREATE TABLE block_enables (
+    block_id INTEGER NOT NULL REFERENCES functional_blocks(id) ON DELETE CASCADE,
+    net_id   INTEGER NOT NULL REFERENCES nets(id) ON DELETE CASCADE,
+    ordinal  INTEGER NOT NULL,
+    PRIMARY KEY (block_id, net_id)
+);
+CREATE INDEX block_enables_net ON block_enables(net_id);
 CREATE TABLE logic_blocks (
     id INTEGER PRIMARY KEY,
     module_id INTEGER NOT NULL REFERENCES modules(id) ON DELETE CASCADE,
@@ -199,7 +220,7 @@ CREATE TABLE module_layouts (
     updated_at  INTEGER NOT NULL,
     PRIMARY KEY (module_name, parameters)
 );
-PRAGMA user_version = 7;
+PRAGMA user_version = 8;
 )sql";
 
 std::string utf8(const std::filesystem::path& path) {
@@ -295,12 +316,12 @@ void Storage::publish(const std::vector<SourceSnapshot>& sources, const std::vec
         if (!version_row.next()) throw std::runtime_error("SQLite schema version unavailable");
         version = version_row.number(0);
     }
-    // A new file has version 0 and gets the current schema; version 7 already
+    // A new file has version 0 and gets the current schema; version 8 already
     // has it. Anything else is an old or foreign database: refuse before the
     // first write so the transaction rolls back and the file is untouched.
-    if (version != 0 && version != 7) {
+    if (version != 0 && version != 8) {
         throw std::runtime_error("unsupported SQLite schema version: " + std::to_string(version) +
-                                 " (expected 7); delete the database and restart");
+                                 " (expected 8); delete the database and restart");
     }
     if (version == 0) sql(db, schema);
 
@@ -352,14 +373,15 @@ VALUES(?1,?2,?3,(SELECT id FROM nets WHERE module_id = ?1 AND name = ?2))
 )sql");
     Statement insert_endpoint(db, "INSERT INTO net_endpoints(net_id,instance_id,port_name,role) VALUES(?1,?2,?3,?4)");
     Statement insert_domain(db, R"sql(
-INSERT INTO clock_domains(id,module_id,clock,edge,reset,reset_edge)
-VALUES(?1,?2,?3,?4,NULLIF(?5,''),NULLIF(?6,''))
+INSERT INTO clock_domains(id,module_id,clock,edge,reset,reset_edge,reset_kind)
+VALUES(?1,?2,?3,?4,NULLIF(?5,''),NULLIF(?6,''),NULLIF(?7,''))
 )sql");
     Statement insert_block(db, R"sql(
 INSERT INTO functional_blocks(module_id,name,kind,file_id,start_line,end_line,domain_id)
 VALUES(?1,?2,?3,?4,?5,?6,NULLIF(?7,''))
 )sql");
     Statement insert_access(db, "INSERT INTO block_accesses(block_id,net_id,role) VALUES(?1,?2,?3)");
+    Statement insert_enable(db, "INSERT INTO block_enables(block_id,net_id,ordinal) VALUES(?1,?2,?3)");
 
     std::map<std::string, Id> file_ids;
     std::map<std::pair<std::string, std::string>, Id> module_ids;
@@ -390,7 +412,8 @@ VALUES(?1,?2,?3,?4,?5,?6,NULLIF(?7,''))
             insert_endpoint.insert(nets.at(endpoint.net), instances.at(endpoint.instance), endpoint.port, endpoint.role);
         }
         for (const auto& domain : module.domains) {
-            insert_domain.insert(domain.id, id, domain.clock, domain.edge, domain.reset, domain.reset_edge);
+            insert_domain.insert(domain.id, id, domain.clock, domain.edge, domain.reset, domain.reset_edge,
+                                 domain.reset_kind);
         }
         std::map<std::string, Id> blocks;
         for (const auto& block : module.blocks) {
@@ -400,6 +423,11 @@ VALUES(?1,?2,?3,?4,?5,?6,NULLIF(?7,''))
         }
         for (const auto& access : module.accesses) {
             insert_access.insert(blocks.at(access.block), nets.at(access.net), access.role);
+        }
+        for (const auto& block : module.blocks) {
+            for (std::size_t ordinal = 0; ordinal < block.enables.size(); ++ordinal) {
+                insert_enable.insert(blocks.at(block.name), nets.at(block.enables[ordinal]), Id(ordinal));
+            }
         }
     }
     // Rebind saved logic blocks onto the new variant rows by (module name,
@@ -514,13 +542,14 @@ WHERE e.net_id = ?1 ORDER BY e.id
     json blocks = json::array(), domains = json::array();
     {
         Statement query(db, R"sql(
-SELECT d.id,d.clock,d.edge,d.reset,d.reset_edge FROM clock_domains d
+SELECT d.id,d.clock,d.edge,d.reset,d.reset_edge,d.reset_kind FROM clock_domains d
 WHERE d.module_id = ?1 ORDER BY d.rowid
 )sql");
         query.bind(id);
         while (query.next()) {
             domains.push_back({{"id", query.text(0)}, {"clock", query.text(1)}, {"edge", query.text(2)},
-                               {"reset", query.nullable_text(3)}, {"reset_edge", query.nullable_text(4)}});
+                               {"reset", query.nullable_text(3)}, {"reset_edge", query.nullable_text(4)},
+                               {"reset_kind", query.nullable_text(5)}});
         }
     }
     {
@@ -533,6 +562,11 @@ WHERE b.module_id = ?1 ORDER BY b.id
 SELECT n.name,a.role FROM block_accesses a JOIN nets n ON n.id = a.net_id
 WHERE a.block_id = ?1 ORDER BY a.rowid
 )sql");
+        // Enables keep their source order through ordinal, unlike row order.
+        Statement enables(db, R"sql(
+SELECT n.name FROM block_enables e JOIN nets n ON n.id = e.net_id
+WHERE e.block_id = ?1 ORDER BY e.ordinal
+)sql");
         query.bind(id);
         while (query.next()) {
             json block_accesses = json::array();
@@ -540,8 +574,12 @@ WHERE a.block_id = ?1 ORDER BY a.rowid
             while (accesses.next()) {
                 block_accesses.push_back({{"net", accesses.text(0)}, {"role", accesses.text(1)}});
             }
+            json block_enables = json::array();
+            enables.bind(query.number(3));
+            while (enables.next()) block_enables.push_back(enables.text(0));
             blocks.push_back({{"name", query.text(4)}, {"kind", query.text(5)}, {"source", range(query)},
-                              {"domain_id", query.nullable_text(6)}, {"accesses", std::move(block_accesses)}});
+                              {"domain_id", query.nullable_text(6)}, {"enables", std::move(block_enables)},
+                              {"accesses", std::move(block_accesses)}});
         }
     }
     read.commit();

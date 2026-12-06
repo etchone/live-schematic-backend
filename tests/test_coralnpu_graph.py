@@ -27,8 +27,10 @@ SOURCES = (
     RTL / "common/edff.sv",
     RTL / "common/cdffr.sv",
 )
-CLOCK = ("clk", "posedge", None, None)
-ASYNC = ("clk", "posedge", "rstn", "negedge")
+# A domain is (clock, edge, reset, reset_kind, reset_edge).  The pinned sources
+# only use asynchronous resets, so no domain reports a synchronous one.
+CLOCK = ("clk", "posedge", None, None, None)
+ASYNC = ("clk", "posedge", "rstn", "async", "negedge")
 FIFO_PORTS = {
     "clk": ("input", 1),
     "rstn": ("input", 1),
@@ -75,21 +77,23 @@ def check_widths(graph, port_widths, net_widths):
 def check_processes(graph, db, file, expected, offset=0):
     module = graph["name"]
     blocks = named(graph["blocks"], f"{module} functional blocks")
-    domains = {row["id"]: (row["clock"], row["edge"], row["reset"], row["reset_edge"])
+    domains = {row["id"]: (row["clock"], row["edge"], row["reset"],
+                           row["reset_kind"], row["reset_edge"])
                for row in graph["domains"]}
     equal(len(domains), len(graph["domains"]), f"{module} unique domain identifiers")
-    equal(Counter(domains.values()), Counter({domain: 1 for _, _, domain, _, _ in expected.values()
+    equal(Counter(domains.values()), Counter({domain: 1 for _, _, domain, _, _, _ in expected.values()
                                              if domain is not None}), f"{module} clock domains")
     by_start = {block["source"]["start_line"]: block for block in blocks.values()}
     equal(len(by_start), len(blocks), f"{module} unique process start lines")
     equal(set(by_start), {line + offset for line in expected}, f"{module} functional block set")
-    for start, (end, kind, domain, reads, writes) in expected.items():
+    for start, (end, kind, domain, reads, writes, enables) in expected.items():
         block = by_start[start + offset]
         context = f"{module} {kind} on line {start + offset}"
         equal(block["kind"], kind, f"{context} kind")
         check_source(block["source"], db, file, start + offset, end + offset, context)
         domain_id = block["domain_id"]
         equal(None if domain_id is None else domains[domain_id], domain, f"{context} domain")
+        equal(block["enables"], list(enables), f"{context} enables")
         accesses = Counter((row["net"], row["role"]) for row in block["accesses"])
         equal(accesses, Counter([(net, "read") for net in reads] + [(net, "write") for net in writes]),
               f"{context} read/write dependencies")
@@ -114,10 +118,10 @@ def check_aligner(port, db, file, lanes=8, offset=0, document=None):
           "Aligner dedicated layout document")
     equal(graph["instances"], [], "Aligner instances")
     return check_processes(graph, db, file, {
-        36: (41, "always_comb", None, ("valid_count", "valid_in"), ("valid_count",)),
+        36: (41, "always_comb", None, ("valid_count", "valid_in"), ("valid_count",), ()),
         45: (58, "always_comb", None,
              ("valid_count", "valid_in", "valid_idx", "output_valid_map", "data_in"),
-             ("valid_idx", "output_valid_map", "valid_out", "data_out")),
+             ("valid_idx", "output_valid_map", "valid_out", "data_out"), ()),
     }, offset)
 
 
@@ -125,13 +129,16 @@ def check_fifo(port, db, file):
     graph = load_graph(port, db, file, "MultiFifo", 16, 101)
     check_widths(graph, FIFO_PORTS, {"head": 5, "tail": 5, "m_fill_level": 5, "buffer": 128})
     equal(graph["instances"], [], "MultiFifo instances")
+    # The posedge-only buffer block opens with `if (i < valid_in)` inside a for
+    # loop: after leaving the loop header only the variable declaration remains,
+    # so its leading statement is not a condition and valid_in stays a read.
     check_processes(graph, db, file, {
-        55: (57, "always_comb", None, ("m_fill_level",), ("fill_level",)),
+        55: (57, "always_comb", None, ("m_fill_level",), ("fill_level",), ()),
         59: (69, "always_ff", ASYNC, ("head", "tail", "m_fill_level", "valid_in", "ready_out"),
-             ("head", "tail", "m_fill_level")),
-        71: (78, "always_ff", CLOCK, ("valid_in", "head", "data_in"), ("buffer",)),
-        80: (84, "always_comb", None, ("tail", "buffer"), ("data_out",)),
-        88: (98, "always", CLOCK, ("valid_in", "ready_out", "m_fill_level"), ()),
+             ("head", "tail", "m_fill_level"), ()),
+        71: (78, "always_ff", CLOCK, ("valid_in", "head", "data_in"), ("buffer",), ()),
+        80: (84, "always_comb", None, ("tail", "buffer"), ("data_out",), ()),
+        88: (98, "always", CLOCK, ("valid_in", "ready_out", "m_fill_level"), (), ()),
     })
 
 

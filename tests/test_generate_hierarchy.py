@@ -74,7 +74,7 @@ NESTED_NAMES = {f"outer[{k}].inner[{n}].nested" for k in (0, 1) for n in (0, 1)}
 UNNAMED = re.compile(r"(genblk\d+)\[([01])\]\.w")
 SCHEMA_TABLES = {
     "source_files", "modules", "instances", "nets", "module_ports", "net_endpoints",
-    "clock_domains", "functional_blocks", "block_accesses",
+    "clock_domains", "functional_blocks", "block_accesses", "block_enables",
     "logic_blocks", "logic_block_members", "module_layouts",
 }
 SCHEMA_COLUMNS = {
@@ -85,7 +85,8 @@ SCHEMA_COLUMNS = {
     "nets": {"id", "module_id", "name", "data_type", "bit_width"},
     "functional_blocks": {"id", "module_id", "name", "kind", "file_id", "start_line", "end_line",
                           "domain_id"},
-    "clock_domains": {"id", "module_id", "clock", "edge", "reset", "reset_edge"},
+    "clock_domains": {"id", "module_id", "clock", "edge", "reset", "reset_edge",
+                      "reset_kind"},
     "logic_blocks": {"id", "module_id", "name"},
     "module_layouts": {"module_name", "parameters", "layout_json", "updated_at"},
 }
@@ -126,7 +127,7 @@ def source_key(location):
 
 
 def check_schema(db):
-    expect_version(db, 7)
+    expect_version(db, 8)
     with closing(sqlite3.connect(db.as_uri() + "?mode=ro", uri=True)) as conn:
         tables = {row[0] for row in conn.execute(
             "SELECT name FROM sqlite_master WHERE type = 'table'")}
@@ -317,8 +318,8 @@ def check_blocks(db, top_source, graph, g_iterations):
     for row in domains:
         equal(row["id"], row["clock"] + ':posedge', f"{row['id']} domain id")
         require(row["clock"] in nets, f"{row['id']} clock net is published")
-        equal((row["edge"], row["reset"], row["reset_edge"]), ("posedge", None, None),
-              f"{row['id']} domain shape")
+        equal((row["edge"], row["reset"], row["reset_kind"], row["reset_edge"]),
+              ("posedge", None, None, None), f"{row['id']} domain shape")
     equal(set(ids), {"d[0].clk_g:posedge", "d[1].clk_g:posedge"}, "clock domain ids")
 
 

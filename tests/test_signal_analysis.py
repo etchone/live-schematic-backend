@@ -21,18 +21,22 @@ LAYOUT_DOCUMENT = {"nodes": [{"id": "u_sink", "at": [17, 29]}],
 
 
 # Domain expectations use signal names and edges instead of generated identifiers.
-ASYNC = ("clk", "posedge", "rst_n", "negedge")
-SYNC = ("clk", "posedge", None, None)
-NEGEDGE = ("clk", "negedge", None, None)
-ACTIVE_HIGH = ("fast_clk", "posedge", "clear", "posedge")
+# A domain is (clock, edge, reset, reset_kind, reset_edge): an asynchronous reset
+# reports its edge, a synchronous reset has no reliable polarity and reports none.
+ASYNC = ("clk", "posedge", "rst_n", "async", "negedge")
+SYNC = ("clk", "posedge", "sync_reset", "sync", None)
+NEGEDGE = ("clk", "negedge", None, None, None)
+ACTIVE_HIGH = ("fast_clk", "posedge", "clear", "async", "posedge")
+# (end line, kind, domain, reads, writes, enables). The synchronous reset is a
+# control guard, so sync_reset is no longer a data read of its block.
 BLOCKS = {
-    11: (11, "assign", None, ("b", "c"), "a"),
-    13: (18, "always", ASYNC, ("b",), "q_async"),
-    20: (23, "always_ff", ASYNC, ("c",), "q_ff"),
-    25: (28, "always", SYNC, ("sync_reset", "b", "c"), "q_sync"),
-    30: (31, "always", NEGEDGE, ("c",), "q_neg"),
-    33: (36, "always", ACTIVE_HIGH, ("c",), "q_fast"),
-    38: (38, "always", None, ("b", "c"), "q_comb"),
+    11: (11, "assign", None, ("b", "c"), "a", ()),
+    13: (18, "always", ASYNC, ("b",), "q_async", ()),
+    20: (23, "always_ff", ASYNC, ("c",), "q_ff", ()),
+    25: (28, "always", SYNC, ("b", "c"), "q_sync", ()),
+    30: (31, "always", NEGEDGE, ("c",), "q_neg", ()),
+    33: (36, "always", ACTIVE_HIGH, ("c",), "q_fast", ()),
+    38: (38, "always", None, ("b", "c"), "q_comb", ()),
 }
 
 
@@ -60,21 +64,31 @@ def by_name(rows, context):
 def check_domains(graph, nets):
     domains = {}
     for row in objects(graph["domains"], "domains"):
+        equal(set(row), {"id", "clock", "edge", "reset", "reset_kind", "reset_edge"},
+              "clock domain fields")
         identifier = nonempty_string(row["id"], "domain.id")
         require(identifier not in domains, f"duplicate domain id {identifier!r}")
         clock = nonempty_string(row["clock"], "domain.clock")
         require(clock in nets, f"domain clock {clock!r} has no net")
         edge = nonempty_string(row["edge"], "domain.edge")
         require(edge in ("posedge", "negedge"), f"unknown clock edge {edge!r}")
-        reset, reset_edge = row["reset"], row["reset_edge"]
+        reset, reset_edge, reset_kind = row["reset"], row["reset_edge"], row["reset_kind"]
         if reset is None:
-            require(reset_edge is None, "clock-only domain must have null reset_edge")
+            require(reset_edge is None and reset_kind is None,
+                    "clock-only domain must have null reset_edge and reset_kind")
+            equal(identifier, f"{clock}:{edge}", "clock-only domain id")
         else:
             nonempty_string(reset, "domain.reset")
             require(reset in nets, f"domain reset {reset!r} has no net")
-            nonempty_string(reset_edge, "domain.reset_edge")
-            require(reset_edge in ("posedge", "negedge"), f"unknown reset edge {reset_edge!r}")
-        domains[identifier] = (clock, edge, reset, reset_edge)
+            require(reset_kind in ("sync", "async"), f"unknown reset kind {reset_kind!r}")
+            if reset_kind == "sync":
+                # A sync reset has no reliable polarity, so it reports no edge.
+                require(reset_edge is None, "a sync reset domain must have null reset_edge")
+                equal(identifier, f"{clock}:{edge}:{reset}:sync", "sync domain id")
+            else:
+                require(reset_edge in ("posedge", "negedge"), f"unknown reset edge {reset_edge!r}")
+                equal(identifier, f"{clock}:{edge}:{reset}:{reset_edge}", "async domain id")
+        domains[identifier] = (clock, edge, reset, reset_kind, reset_edge)
     equal(Counter(domains.values()), Counter((ASYNC, SYNC, NEGEDGE, ACTIVE_HIGH)),
           "distinct domain signatures and shared asynchronous reset")
     return domains
@@ -89,8 +103,11 @@ def check_blocks(graph, db, source, nets, domains, offset):
         start = location["start_line"] - offset
         require(start in BLOCKS and start not in seen, f"unexpected or duplicate block at line {start}")
         seen.add(start)
-        end, kind, expected_domain, reads, writes = BLOCKS[start]
+        end, kind, expected_domain, reads, writes, enables = BLOCKS[start]
+        equal(set(block), {"name", "kind", "source", "domain_id", "enables", "accesses"},
+              f"block fields at line {start}")
         equal(block["kind"], kind, f"kind at line {start}")
+        equal(block["enables"], list(enables), f"enables at line {start}")
         check_source(location, db, source, start + offset, end + offset, f"block at line {start}")
         domain_id = block["domain_id"]
         if expected_domain is None:
@@ -143,6 +160,13 @@ def expect_version(db, version):
     with closing(sqlite3.connect(db.as_uri() + "?mode=ro", uri=True)) as conn:
         equal(conn.execute("PRAGMA user_version").fetchone(), (version,), "SQLite schema version")
         equal(conn.execute("PRAGMA foreign_key_check").fetchall(), [], "SQLite foreign keys")
+        # The reset kind is stored beside the domain, and a control input is
+        # never stored as an access role: enables have their own table.
+        equal({row[1] for row in conn.execute("PRAGMA table_info(clock_domains)")},
+              {"id", "module_id", "clock", "edge", "reset", "reset_edge", "reset_kind"},
+              "clock_domains columns")
+        equal({row[1] for row in conn.execute("PRAGMA table_info(block_enables)")},
+              {"block_id", "net_id", "ordinal"}, "block_enables columns")
 
 
 def published_parameters(db, name):
@@ -177,7 +201,7 @@ def test_signals(executable):
         database = cwd / "signals.db"
         with service(executable, cwd, manifest, database) as port:
             check_graph(port, database, source)
-            expect_version(database, 7)
+            expect_version(database, 8)
 
         # The layout document lives in module_layouts, which a publish never
         # reads or rewrites. A publish write failure must leave the schema, its
@@ -193,19 +217,19 @@ def test_signals(executable):
         committed = snapshot(database)
         expect_startup_failure(executable, cwd, manifest, database, "publish write failure",
                                diagnostic="fixture publish write failure")
-        equal(snapshot(database), committed, "failed publish preserves the v7 schema and the layout document")
-        expect_version(database, 7)
+        equal(snapshot(database), committed, "failed publish preserves the v8 schema and the layout document")
+        expect_version(database, 8)
         with closing(sqlite3.connect(database)) as conn, conn:
             conn.execute("DROP TRIGGER fail_publish")
         with service(executable, cwd, manifest, database) as port:
             check_graph(port, database, source, documents=LAYOUT_DOCUMENT)
-            expect_version(database, 7)
+            expect_version(database, 8)
 
         shifted = "// Shift source ranges on the next import.\n" + fixture
         source.write_text(shifted, encoding="utf-8")
         with service(executable, cwd, manifest, database) as port:
             check_graph(port, database, source, offset=1, documents=LAYOUT_DOCUMENT)
-            expect_version(database, 7)
+            expect_version(database, 8)
         baseline = snapshot(database)
         invalid = shifted.replace("assign a = b & c;", "assign a = ;", 1)
         require(invalid != shifted, "malformed syntax fixture must replace the original assign")

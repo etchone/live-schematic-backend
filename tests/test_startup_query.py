@@ -220,7 +220,7 @@ def tables(db):
             "SELECT name FROM sqlite_master WHERE type = 'table'")}
 
 
-VERSION_GUARD = "unsupported SQLite schema version: {version} (expected 7); delete the database and restart"
+VERSION_GUARD = "unsupported SQLite schema version: {version} (expected 8); delete the database and restart"
 GUARDED_TABLES = {"source_files", "modules", "instances", "nets", "module_ports",
                   "net_endpoints", "clock_domains", "functional_blocks", "block_accesses",
                   "logic_blocks", "logic_block_members", "module_layouts"}
@@ -363,7 +363,7 @@ def test_version_guard(executable):
         (cwd / "guard.sv").write_text(VERSION_GUARD_SOURCE, encoding="utf-8")
         manifest = cwd / "guard.f"
         manifest.write_text("guard.sv\n", encoding="utf-8")
-        for version in (6, 99):
+        for version in (7, 99):
             check_version_guard(executable, cwd, manifest, version)
 
 
