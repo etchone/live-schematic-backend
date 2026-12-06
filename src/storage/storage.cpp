@@ -253,7 +253,31 @@ json parameter_json(const std::string& text) {
     return parsed.is_object() ? parsed : json::object();
 }
 
+// A stored layout is the raw JSON text of an object, or NULL for no layout.
+json layout_text(const json& value) { return value.is_object() ? json(value.dump()) : json(nullptr); }
+
 }  // namespace
+
+// Layout bodies accept exactly two top-level members. Each names a class of
+// objects and maps hierarchical names to layouts; null means the class is not
+// changed, so only keys present in the body are written.
+Storage::LayoutMap Storage::layout_map(const json& body, const char* field) {
+    LayoutMap layouts;
+    if (!body.contains(field) || body[field].is_null()) return layouts;
+    const auto& entries = body[field];
+    if (!entries.is_object()) {
+        throw RequestError(RequestError::Kind::invalid,
+                           std::string(field) + " must be an object or null");
+    }
+    for (const auto& [name, value] : entries.items()) {
+        if (!value.is_object() && !value.is_null()) {
+            throw RequestError(RequestError::Kind::invalid,
+                               std::string(field) + " layout for " + name + " must be an object or null");
+        }
+        layouts.emplace(name, value);
+    }
+    return layouts;
+}
 
 Storage::Storage(const std::filesystem::path& database) {
     sqlite3* raw = nullptr;
@@ -865,6 +889,36 @@ void Storage::set_logic_block_members(const std::string& module,
             else insert.insert(id, kind, member_key);
         }
     }
+    write.commit();
+}
+
+void Storage::write_layouts(Id module, const char* table, const LayoutMap& layouts) const {
+    // Both tables expose the same (module_id, name) key and layout_json column.
+    const auto instances = std::string_view(table) == "instances";
+    Statement select(db_.get(), instances ? "SELECT id FROM instances WHERE module_id = ?1 AND name = ?2"
+                                          : "SELECT id FROM nets WHERE module_id = ?1 AND name = ?2");
+    Statement update(db_.get(),
+                     instances ? "UPDATE instances SET layout_json = ?3 WHERE id = ?1 AND module_id = ?2"
+                               : "UPDATE nets SET layout_json = ?3 WHERE id = ?1 AND module_id = ?2");
+    for (const auto& [name, value] : layouts) {
+        select.bind(module, name);
+        if (!select.next()) {
+            throw RequestError(RequestError::Kind::not_found, std::string(table) + " not found: " + name);
+        }
+        update.insert(select.number(0), module, layout_text(value));
+    }
+}
+
+void Storage::write_layout(const std::string& module, const std::map<std::string, std::string>& parameters,
+                           const LayoutMap& instances, const LayoutMap& nets) {
+    Transaction write(db_.get(), "BEGIN IMMEDIATE");
+    const auto module_id = variant(module, parameters);
+    if (!module_id) throw RequestError(RequestError::Kind::not_found, "module variant not found: " + module);
+    // SQLite's UNIQUE(module_id, name) makes each pair resolve to one row. The
+    // Transaction rolls back on any rejection, so an unknown name leaves every
+    // other layout in the request unwritten as well.
+    write_layouts(module_id, "instances", instances);
+    write_layouts(module_id, "nets", nets);
     write.commit();
 }
 

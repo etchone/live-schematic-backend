@@ -53,6 +53,17 @@ public:
                                  const std::map<std::string, std::string>& parameters,
                                  const std::string& block, const nlohmann::json& body);
 
+    // A layout is an opaque JSON object or null, stored per (module variant,
+    // object name). Only the names present in the maps are written: this is a
+    // merge, not a replacement. An unknown module variant or object name
+    // rejects the whole request, so one transaction writes all or nothing.
+    using LayoutMap = std::map<std::string, nlohmann::json>;
+    // The request body's instances or nets member, or an empty map when it is
+    // absent or null. Values must be objects or null; anything else is rejected.
+    static LayoutMap layout_map(const nlohmann::json& body, const char* field);
+    void write_layout(const std::string& module, const std::map<std::string, std::string>& parameters,
+                      const LayoutMap& instances, const LayoutMap& nets);
+
 private:
     using Id = sqlite3_int64;
 
@@ -60,6 +71,7 @@ private:
     Id logic_block_id(Id module, const std::string& key) const;
     Id logic_block_by_name(Id module, const std::string& name) const;
     Id member_id(Id module, const std::string& kind, const std::string& name) const;
+    void write_layouts(Id module, const char* table, const LayoutMap& layouts) const;
     Id parent_id(Id module, const nlohmann::json& value) const;
     // The member row naming this block is its only parent link.
     Id parent_of(Id block) const;

@@ -163,4 +163,19 @@ void ProjectService::set_logic_block_members(const std::string& module,
     storage_->set_logic_block_members(module, parameters, block, body);
 }
 
+void ProjectService::write_layout(const std::string& module,
+                                  const std::map<std::string, std::string>& parameters,
+                                  const nlohmann::json& body) {
+    // The body names instances and nets; everything else is a client error.
+    for (const auto& [key, value] : body.items()) {
+        (void)value;
+        if (key != "instances" && key != "nets") {
+            throw RequestError(RequestError::Kind::invalid, "unknown layout field: " + key);
+        }
+    }
+    std::lock_guard lock(mutex_);
+    storage_->write_layout(module, parameters, Storage::layout_map(body, "instances"),
+                           Storage::layout_map(body, "nets"));
+}
+
 }  // namespace live_schematic

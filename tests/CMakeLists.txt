@@ -68,4 +68,9 @@ if(TARGET live-schematic-backend)
         COMMAND ${Python3_EXECUTABLE} ${CMAKE_CURRENT_SOURCE_DIR}/test_logic_blocks.py
                 --executable $<TARGET_FILE:live-schematic-backend>)
     set_tests_properties(backend_logic_blocks PROPERTIES TIMEOUT 120)
+    add_test(
+        NAME backend_layout_api
+        COMMAND ${Python3_EXECUTABLE} ${CMAKE_CURRENT_SOURCE_DIR}/test_layout_api.py
+                --executable $<TARGET_FILE:live-schematic-backend>)
+    set_tests_properties(backend_layout_api PROPERTIES TIMEOUT 120)
 endif()

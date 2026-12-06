@@ -44,6 +44,10 @@ public:
     void set_logic_block_members(const std::string& module,
                                  const std::map<std::string, std::string>& parameters,
                                  const std::string& block, const nlohmann::json& body);
+    // Writes the instance and net layouts named by the body in one transaction;
+    // see Storage::write_layout.
+    void write_layout(const std::string& module, const std::map<std::string, std::string>& parameters,
+                      const nlohmann::json& body);
     void reparse();
     void reparse_file(const std::filesystem::path& file);
 

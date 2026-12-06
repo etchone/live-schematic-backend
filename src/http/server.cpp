@@ -173,6 +173,13 @@ void serve(ProjectService& service, std::uint16_t port) {
             return nullptr;
         });
     });
+    Rest::Routes::Put(router, "/api/modules/:name/layout",
+                      [&service](const Rest::Request& request, Http::ResponseWriter response) {
+        return write_route(response, request, Http::Code::Ok, [&](const json& body) -> json {
+            service.write_layout(request.param(":name").as<std::string>(), query_parameters(request), body);
+            return nullptr;
+        });
+    });
     Rest::Routes::Post(router, "/api/reparse", [&service](const Rest::Request& request, Http::ResponseWriter response) {
         if (!request.body().empty()) {
             return respond(response, Http::Code::Bad_Request, {{"error", "request body must be empty"}});
