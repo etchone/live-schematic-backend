@@ -14,7 +14,8 @@ import tempfile
 from urllib.parse import urlencode
 
 from test_logic_blocks import request
-from test_reparse import file_body, post
+from test_reparse import advance_mtime
+from test_reparse import restart
 from test_startup_query import check_source, equal, get, named, require, service
 
 
@@ -206,14 +207,17 @@ def read_documents(db):
 
 
 def check_aligner_documents(db):
-    """The Aligner variant that exists keeps its document, and only that one."""
+    """The lane-count change adds the N=4 variant and keeps the N=8 one.
+
+    This node publishes incrementally, so a variant the analysis no longer
+    reaches is not pruned (decision 12).  Both variants exist and each keeps
+    its own document; no document is copied between them.
+    """
     with closing(sqlite3.connect(db.as_uri() + "?mode=ro", uri=True)) as conn:
         equal([row[0] for row in conn.execute(
             "SELECT parameters FROM modules WHERE name = 'Aligner' ORDER BY parameters")],
-              ['{"N":"4","T":"logic[7:0]"}'],
-              "the lane-count change leaves exactly the re-elaborated Aligner variant")
-    # The retired N=8 variant keeps its document row; the live N=4 variant has
-    # its own. No document was copied between them: each is keyed by variant.
+              ['{"N":"4","T":"logic[7:0]"}', '{"N":"8","T":"logic[7:0]"}'],
+              "the lane-count change adds the N=4 variant beside the N=8 one")
     equal(read_documents(db), {("Aligner", '{"N":"4","T":"logic[7:0]"}'): NET_LAYOUT,
                                ("Aligner", '{"N":"8","T":"logic[7:0]"}'): NET_LAYOUT,
                                ("handshake_ff", HANDSHAKE_JSON): INSTANCE_LAYOUT},
@@ -239,42 +243,61 @@ def test_coralnpu_graph(executable, coral_root):
             put_documents(port)
             equal(read_documents(db), {("Aligner", '{"N":"8","T":"logic[7:0]"}'): NET_LAYOUT,
                                        ("handshake_ff", HANDSHAKE_JSON): INSTANCE_LAYOUT},
-                  "the two documents before the reparse")
+                  "the two documents before the restart")
 
-            handshake.write_text("// Move the instance line ranges without changing the RTL.\n"
-                                 + handshake.read_text(encoding="utf-8"), encoding="utf-8")
-            source = aligner.read_text(encoding="utf-8")
-            changed = source.replace("parameter N = 8", "parameter N = 4", 1)
-            require(changed != source, "Aligner fixture contains the pinned default lane count")
-            aligner.write_text("// Shift source ranges.\n" + changed, encoding="utf-8")
+        # A restart over the unchanged disk must reproduce every published
+        # graph and leave both documents in place.  Its process has to be
+        # stopped before the sources below are edited.
+        restart(executable, project, manifest, db,
+                lambda live: (check_aligner(live, db, aligner, document=NET_LAYOUT),
+                              check_fifo(live, db, fifo),
+                              check_handshake(live, db, project, document=INSTANCE_LAYOUT),
+                              equal(read_documents(db),
+                                    {("Aligner", '{"N":"8","T":"logic[7:0]"}'): NET_LAYOUT,
+                                     ("handshake_ff", HANDSHAKE_JSON): INSTANCE_LAYOUT},
+                                    "a restart leaves every document row unchanged")))
 
-            # The new lane count retires the N=8 Aligner variant.  Its layout
-            # document is keyed by variant and carries no foreign key, so it
-            # stays in module_layouts untouched: the document survives the
-            # variant it described.  The newly published N=4 variant has no
-            # document of its own, so it reads null (test_module_layouts covers
-            # the full restore path).
-            post(port, "/api/reparse/file", file_body(SOURCES[0].as_posix()))
-            equal(read_documents(db), {("Aligner", '{"N":"8","T":"logic[7:0]"}'): NET_LAYOUT,
-                                       ("handshake_ff", HANDSHAKE_JSON): INSTANCE_LAYOUT},
+        # The new lane count retires the N=8 Aligner variant.  Its layout
+        # document is keyed by variant and carries no foreign key, so it stays
+        # in module_layouts untouched: the document survives the variant it
+        # described.  The newly published N=4 variant has no document of its
+        # own, so it reads null (test_module_layouts covers the restore path).
+        advance_mtime(handshake,
+                      "// Move the instance line ranges without changing the RTL.\n"
+                      + handshake.read_text(encoding="utf-8"))
+        source = aligner.read_text(encoding="utf-8")
+        changed = source.replace("parameter N = 8", "parameter N = 4", 1)
+        require(changed != source, "Aligner fixture contains the pinned default lane count")
+        advance_mtime(aligner, "// Shift source ranges.\n" + changed)
+
+        def relabelled(live):
+            equal(read_documents(db),
+                  {("Aligner", '{"N":"8","T":"logic[7:0]"}'): NET_LAYOUT,
+                   ("handshake_ff", HANDSHAKE_JSON): INSTANCE_LAYOUT},
                   "the retired Aligner variant keeps its document row verbatim")
-            equal(request(port, "GET", "/api/modules/Aligner/layout")[1], None,
+            equal(request(live, "GET", "/api/modules/Aligner/layout")[1], None,
                   "the re-elaborated N=4 Aligner variant starts without a document")
-            put_document(port, "Aligner", NET_LAYOUT, {"N": "4", "T": "logic[7:0]"})
+            put_document(live, "Aligner", NET_LAYOUT, {"N": "4", "T": "logic[7:0]"})
             check_aligner_documents(db)
-            equal(check_aligner(port, db, aligner, lanes=4, offset=1, document=NET_LAYOUT),
-                  block_names, "Aligner process identifiers across the reparse")
-            check_fifo(port, db, fifo)
-            check_handshake(port, db, project, document=INSTANCE_LAYOUT)
+            equal(check_aligner(live, db, aligner, lanes=4, offset=1, document=NET_LAYOUT),
+                  block_names, "Aligner process identifiers across the restart")
+            check_fifo(live, db, fifo)
+            check_handshake(live, db, project, offset=1, document=INSTANCE_LAYOUT)
+            # A second restart changes nothing further.
+            equal(read_documents(db),
+                  {("Aligner", '{"N":"4","T":"logic[7:0]"}'): NET_LAYOUT,
+                   ("Aligner", '{"N":"8","T":"logic[7:0]"}'): NET_LAYOUT,
+                   ("handshake_ff", HANDSHAKE_JSON): INSTANCE_LAYOUT},
+                  "the second restart leaves every document row unchanged")
 
-            post(port, "/api/reparse/file", file_body(handshake))
-            check_handshake(port, db, project, offset=1, document=INSTANCE_LAYOUT)
+        restart(executable, project, manifest, db, relabelled)
+
+        def repeated(live):
+            check_handshake(live, db, project, offset=1, document=INSTANCE_LAYOUT)
             check_aligner_documents(db)
-            check_aligner(port, db, aligner, lanes=4, offset=1, document=NET_LAYOUT)
-            equal(read_documents(db), {("Aligner", '{"N":"4","T":"logic[7:0]"}'): NET_LAYOUT,
-                                       ("Aligner", '{"N":"8","T":"logic[7:0]"}'): NET_LAYOUT,
-                                       ("handshake_ff", HANDSHAKE_JSON): INSTANCE_LAYOUT},
-                  "the second reparse leaves every document row unchanged")
+            check_aligner(live, db, aligner, lanes=4, offset=1, document=NET_LAYOUT)
+
+        restart(executable, project, manifest, db, repeated)
 
 
 def main():

@@ -20,7 +20,8 @@ void check(sqlite3* db, int code, int expected = SQLITE_OK) {
 }
 
 void sql(sqlite3* db, const char* text) {
-    check(db, sqlite3_exec(db, text, nullptr, nullptr, nullptr));
+    const auto code = sqlite3_exec(db, text, nullptr, nullptr, nullptr);
+    check(db, code);
 }
 
 class Transaction {
@@ -65,6 +66,18 @@ public:
         check(db_, code, SQLITE_ROW);
         return true;
     }
+
+    // A write whose new row id is not needed: an upsert that took its update
+    // branch reports none, so such a caller reads the id back separately.
+    template<class... Args>
+    void run(const Args&... args) {
+        bind(args...);
+        check(db_, sqlite3_step(stmt_), SQLITE_DONE);
+    }
+
+    // Statements are finalized, not reset, so a read that returned its last row
+    // must be reset before the next write or it keeps its lock on the table.
+    void reset() { check(db_, sqlite3_reset(stmt_)); }
 
     Id number(int column) const { return sqlite3_column_int64(stmt_, column); }
     json nullable_number(int column) const {
@@ -347,14 +360,13 @@ void Storage::publish(const std::vector<SourceSnapshot>& sources,
     if (version == 0) sql(db, schema);
 
     // Layouts are not part of the analysis: module_layouts has no foreign key
-    // and is never read, rewritten, or pruned here. A variant that this publish
-    // no longer produces keeps its document row, and a variant that reappears
-    // later reads the same row back unchanged. This is the point of the table.
-    // Logic blocks are authored through REST only, so the analysis never
-    // produces them. Capture them by module variant and public name before the
-    // analysis rows they may reference are dropped, then rebind by name after
-    // the new rows exist; old row ids are never reused. On a new database the
-    // tables exist and are empty.
+    // and is never read, rewritten, or pruned here. This is the point of the
+    // table. Logic blocks are authored through REST only, so the analysis never
+    // produces them. They are captured by module variant and public name
+    // BEFORE the rows their members point at are dropped, and rebound by name
+    // after the new rows exist; old row ids are never reused. Capture is whole,
+    // not per module, because a block of one module may name an object of
+    // another one. On a new database both tables exist and are empty.
     sql(db, R"sql(
 CREATE TEMP TABLE logic_block_saved AS
     SELECT m.name AS module, m.parameters AS parameters, b.name AS name
@@ -370,19 +382,26 @@ CREATE TEMP TABLE logic_member_saved AS
     JOIN logic_blocks b ON b.id = k.logic_block_id
     JOIN modules m ON m.id = b.module_id;
 )sql");
-    sql(db, "DELETE FROM source_files");
-    Statement insert_file(db, "INSERT INTO source_files(path,mtime) VALUES(?1,?2)");
+    Statement upsert_file(db, R"sql(
+INSERT INTO source_files(path,mtime) VALUES(?1,?2)
+ON CONFLICT(path) DO UPDATE SET mtime = excluded.mtime
+)sql");
+    // A replaced variant gives up its id; the new row is inserted later and the
+    // rebound logic blocks are linked to it then.
+    Statement clear_module(db, "DELETE FROM modules WHERE id = ?1");
+    // A declaration keyed by (module_name, file_id) survives a republish
+    // unchanged, so it is inserted once and kept.
     Statement declared(db, "INSERT OR IGNORE INTO module_declarations(file_id,module_name) VALUES(?1,?2)");
     Statement insert_module(db, R"sql(
 INSERT INTO modules(name,parameters,is_default,file_id,start_line,end_line) VALUES(?1,?2,?3,?4,?5,?6)
 )sql");
-    // ?4 is the instance's target module name and ?5 its target_parameters,
-    // which names the variant of the referenced module: the second subquery
-    // resolves it to target_module_id.
+    // ?4 is the instance's target module name and ?5 the id of the variant that
+    // its ?6 target_parameters select, resolved by the caller because that
+    // variant may be inserted later in the same publish.
     Statement insert_instance(db, R"sql(
 INSERT INTO instances(module_id,name,kind,target_module_name,target_module_id,target_parameters,
                       file_id,start_line,end_line)
-VALUES(?1,?2,?3,NULLIF(?4,''),(SELECT id FROM modules WHERE name = ?4 AND parameters = ?5),?5,?6,?7,?8)
+VALUES(?1,?2,?3,NULLIF(?4,''),NULLIF(?5,0),?6,?7,?8,?9)
 )sql");
     // ?6 is the bit width, zero meaning unknown; NULLIF stores it as NULL.
     Statement insert_net(db, R"sql(
@@ -405,39 +424,90 @@ VALUES(?1,?2,?3,?4,?5,?6,NULLIF(?7,''))
     Statement insert_access(db, "INSERT INTO block_accesses(block_id,net_id,role) VALUES(?1,?2,?3)");
     Statement insert_enable(db, "INSERT INTO block_enables(block_id,net_id,ordinal) VALUES(?1,?2,?3)");
 
+    // An upsert that takes its update branch reports no new row id, so the id
+    // is read back by path. The read's statement must be reset before the next
+    // step, or SQLite keeps it open and locks the table for writing.
     std::map<std::string, Id> file_ids;
-    std::map<std::pair<std::string, std::string>, Id> module_ids;
-    for (const auto& [path, mtime] : files) file_ids.emplace(path, insert_file.insert(path, mtime));
+    Statement find_file(db, "SELECT id FROM source_files WHERE path = ?1");
+    for (const auto& [path, mtime] : files) {
+        upsert_file.run(path, mtime);
+        find_file.bind(path);
+        if (!find_file.next()) throw std::runtime_error("source file upsert returned no row: " + path);
+        file_ids.emplace(path, find_file.number(0));
+        find_file.reset();
+    }
     // The start-up scan indexes every ordinary source, whether or not it
     // declares a module: an empty set is a real result, not a missing one.
-    for (const auto& declaration : declarations) {
-        const auto file = file_ids.at(utf8(declaration.file));
-        for (const auto& module : declaration.modules) declared.insert(file, module);
+    if (!declarations.empty()) {
+        for (const auto& declaration : declarations) {
+            const auto file = file_ids.at(utf8(declaration.file));
+            for (const auto& module : declaration.modules) declared.insert(file, module);
+        }
     }
+    // Every variant of this publish is replaced as a whole, in four passes:
+    // look the existing rows up, delete all of them, insert all new rows, then
+    // fill the sub-rows. No old and new row of the same variant may coexist,
+    // because modules is UNIQUE(name, parameters). The delete must run as one
+    // statement: SQLite fires foreign-key actions in the middle of a row
+    // deletion, so an instance cascade can report modules.parameters NOT NULL
+    // for a row that is already on its way out.
+    std::map<std::pair<std::string, std::string>, Id> variant_ids;
+    std::vector<Id> replaced;
     for (const auto& module : modules) {
+        const auto key = std::pair(module.name, json(module.parameters).dump());
+        auto& id = variant_ids[key];
+        Statement lookup(db, "SELECT id FROM modules WHERE name = ?1 AND parameters = ?2");
+        lookup.bind(key.first, key.second);
+        if (lookup.next()) {
+            id = lookup.number(0);
+            replaced.push_back(id);
+        }
+    }
+    // Variants accumulate: a variant this publish does not produce is kept, as
+    // the design requires. Only its is_default flag may have to give way, since
+    // a module whose default parameter value changed by a source edit would
+    // otherwise leave two defaults behind.
+    std::vector<std::pair<std::string, std::string>> defaults;
+    for (const auto& module : modules) {
+        if (module.is_default) defaults.emplace_back(module.name, json(module.parameters).dump());
+    }
+    {
+        Statement clear_default(db, "UPDATE modules SET is_default = 0 "
+                                    "WHERE name = ?1 AND parameters <> ?2 AND is_default = 1");
+        for (const auto& [name, parameters] : defaults) clear_default.run(name, parameters);
+    }
+    for (const auto id : replaced) clear_module.insert(id);
+    std::map<std::pair<std::string, std::string>, Id> module_ids;
+    for (const auto& module : modules) {
+        const auto key = std::pair(module.name, json(module.parameters).dump());
         const auto& loc = module.source;
-        const auto parameters = json(module.parameters).dump();
-        module_ids.emplace(std::pair(module.name, parameters),
-                           insert_module.insert(module.name, parameters, module.is_default ? Id(1) : Id(0),
-                                                file_ids.at(utf8(loc.file)), loc.start_line, loc.end_line));
+        module_ids.emplace(key, insert_module.insert(module.name, key.second,
+                                                     module.is_default ? Id(1) : Id(0),
+                                                     file_ids.at(utf8(loc.file)),
+                                                     loc.start_line, loc.end_line));
     }
     for (const auto& module : modules) {
-        const auto parameters = json(module.parameters).dump();
-        const auto id = module_ids.at(std::pair(module.name, parameters));
+        const auto id = module_ids.at(std::pair(module.name, json(module.parameters).dump()));
         std::map<std::string, Id> instances, nets;
         for (const auto& instance : module.instances) {
-            const auto& loc = instance.source;
-            const auto kind = instance.target.empty() ? "block" : "module";
+            const auto& source = instance.source;
+            const auto target_parameters = json(instance.parameters).dump();
+            // The target is looked up in this publish's own map rather than in
+            // the table, so an instance may name a variant inserted later here.
+            const auto target = module_ids.find(std::pair(instance.target, target_parameters));
+            const auto target_id = target == module_ids.end() ? 0 : target->second;
             instances.emplace(instance.name, insert_instance.insert(
-                id, instance.name, kind, instance.target, json(instance.parameters).dump(),
-                file_ids.at(utf8(loc.file)), loc.start_line, loc.end_line));
+                id, instance.name, instance.target.empty() ? "block" : "module", instance.target,
+                target_id, target_parameters, file_ids.at(utf8(source.file)), source.start_line,
+                source.end_line));
         }
         for (const auto& net : module.nets) {
             nets.emplace(net.name, insert_net.insert(id, net.name, net.data_type, net.bit_width));
         }
         for (const auto& port : module.ports) insert_port.insert(id, port.name, port.direction);
         for (const auto& endpoint : module.endpoints) {
-            insert_endpoint.insert(nets.at(endpoint.net), instances.at(endpoint.instance), endpoint.port, endpoint.role);
+            insert_endpoint.insert(nets.at(endpoint.net), instances.at(endpoint.instance), endpoint.port,
+                                   endpoint.role);
         }
         for (const auto& domain : module.domains) {
             insert_domain.insert(domain.id, id, domain.clock, domain.edge, domain.reset, domain.reset_edge,
@@ -445,9 +515,9 @@ VALUES(?1,?2,?3,?4,?5,?6,NULLIF(?7,''))
         }
         std::map<std::string, Id> blocks;
         for (const auto& block : module.blocks) {
-            const auto& loc = block.source;
+            const auto& source = block.source;
             blocks.emplace(block.name, insert_block.insert(id, block.name, block.kind,
-                file_ids.at(utf8(loc.file)), loc.start_line, loc.end_line, block.domain));
+                file_ids.at(utf8(source.file)), source.start_line, source.end_line, block.domain));
         }
         for (const auto& access : module.accesses) {
             insert_access.insert(blocks.at(access.block), nets.at(access.net), access.role);
@@ -460,11 +530,15 @@ VALUES(?1,?2,?3,?4,?5,?6,NULLIF(?7,''))
     }
     // Rebind saved logic blocks onto the new variant rows by (module name,
     // parameter mapping) and block name. Member rows are the only nesting
-    // record, so rebinding them by name restores the whole tree.
+    // record, so rebinding them by name restores the whole tree. Only the
+    // blocks of variants this publish replaced are recreated: the blocks of an
+    // untouched module still own their original rows, and a block of a retired
+    // variant has nothing to attach to.
     sql(db, R"sql(
 INSERT INTO logic_blocks(module_id,name)
 SELECT m.id, s.name
-FROM logic_block_saved s JOIN modules m ON m.name = s.module AND m.parameters = s.parameters;
+FROM logic_block_saved s JOIN modules m ON m.name = s.module AND m.parameters = s.parameters
+WHERE NOT EXISTS (SELECT 1 FROM logic_blocks b WHERE b.module_id = m.id AND b.name = s.name);
 WITH resolved AS (
     SELECT b.id AS owner, s.kind AS kind,
            CASE s.kind

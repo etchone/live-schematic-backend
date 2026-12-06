@@ -2,7 +2,7 @@
 """Exercise logic-block ownership: REST-defined, SQLite-authoritative, RTL read-only.
 
 A logic block and its membership are created, renamed, re-parented, and deleted
-only through the REST API; SQLite is the authority and reparse rebinds the
+only through the REST API; SQLite is the authority and a restart rebinds the
 blocks by ``(module name, parameter mapping)``.  Nesting is stored exactly once,
 as ``logic_block_members`` rows with ``kind='logic_block'``; the REST response
 derives ``parent_id`` from those rows and never reads a column for it.  Every
@@ -24,15 +24,14 @@ import sqlite3
 import tempfile
 from urllib.parse import urlencode
 
-from test_reparse import advance_mtime, file_body, post
+from test_reparse import advance_mtime, restart
 from test_signal_analysis import expect_version
-from test_startup_query import equal, get, named, require, service, snapshot
+from test_startup_query import (equal, expect_startup_failure, get, named, require,
+                                service, snapshot)
 
 
 GRAPH = "/api/modules/"
 BLOCKS = "/logic-blocks"
-FILE_REPARSE = "/api/reparse/file"
-FULL_REPARSE = "/api/reparse"
 # A logic block carries no layout: a layout is one document per module variant.
 BLOCK_FIELDS = {"id", "name", "parent_id", "members"}
 MEMBER_KINDS = {"instance", "block", "logic_block"}
@@ -811,20 +810,33 @@ def test_variants(executable):
         db = cwd / "logic.db"
         with service(executable, cwd, manifest, db) as port:
             check_variant_blocks(port, db)
-            # Retiring the W=4 instance retires that variant and its blocks.
-            advance_mtime(top, TOP_WITHOUT_NARROW)
-            post(port, FULL_REPARSE)
-            get(port, logic_url("leaf", {"W": "4"}), expected_status=404)
+        # Deleting the W=4 instance changes top's graph.  An incremental publish
+        # never prunes a variant it no longer reaches (decision 12), so the W=4
+        # variant keeps both its row and its logic blocks.  The only way to
+        # republish is a restart, so the edit and the restart are one step.
+        advance_mtime(top, TOP_WITHOUT_NARROW)
+
+        def retired(port):
+            # The variant is still published, and still owns its two blocks.
+            get(port, logic_url("leaf", {"W": "4"}))
             equal(query(db, """
                 SELECT COUNT(*) FROM logic_blocks b JOIN modules m ON m.id = b.module_id
                 WHERE m.name = 'leaf' AND m.parameters = '{"W":"4"}'
-            """), [(0,)], "retired variant blocks are deleted")
+            """), [(2,)], "the retired variant keeps its logic blocks")
+            equal(sorted(row["name"] for row in block_list(port, "leaf", {"W": "4"})),
+                  ["ctl", "dp"], "the W=4 variant still lists both of its blocks")
+            # The default variant is untouched by the deletion.
             equal(block_list(port, "leaf")[0]["name"], "dp",
-                  "the default variant block survives the retirement")
+                  "the default variant block is unchanged")
             equal({row["name"] for row in block_list(port, "leaf")}, {"dp"},
-                  "default variant blocks survive the retirement")
+                  "default variant blocks are unchanged")
             equal(block_list(port, "leaf", {"W": "1"}), [],
-                  "the surviving W=1 variant keeps no blocks")
+                  "the W=1 variant keeps no blocks")
+            # Only top's graph changed: it no longer instantiates the W=4 leaf.
+            equal(graph_names(port, "top")[1], {"g[0].u", "g[1].u", "u_wide"},
+                  "top's instances after the deletion")
+
+        restart(executable, cwd, manifest, db, retired)
         # The API never rewrites RTL: only the fixture edit above changed a file.
         equal(leaf.read_text(encoding="utf-8"), LEAF, "leaf.sv is never rewritten")
         equal(manifest.read_text(encoding="utf-8"), "top.sv\nleaf.sv\n",
@@ -835,7 +847,7 @@ def test_variants(executable):
 
 
 def block_state(port, module, db=None):
-    """Return name-keyed state so reparse may recreate rows and ids."""
+    """Return name-keyed state so a restart may recreate rows and ids."""
     rows = block_list(port, module)
     by_id = {row["id"]: row["name"] for row in rows}
     state = {}
@@ -892,8 +904,14 @@ def check_reparse_setup(port):
     return {"assign": assign, "instances": instances}
 
 
-def test_reparse(executable):
-    with tempfile.TemporaryDirectory(prefix="live-schematic-logic-reparse-") as directory:
+def test_restart(executable):
+    """A restart rebinds the blocks of every republished variant by name.
+
+    The old in-process reparses are gone.  Each step below therefore edits a
+    source and restarts, which is the only republish path left; the blocks are
+    read from the tables afterwards so row ids may change.
+    """
+    with tempfile.TemporaryDirectory(prefix="live-schematic-logic-restart-") as directory:
         cwd = Path(directory).resolve()
         top, leaf, manifest = write_project(cwd)
         db = cwd / "logic.db"
@@ -907,20 +925,31 @@ def test_reparse(executable):
                   "initial datapath members")
             equal(before["alu"], {"parent": "datapath",
                                   "members": [("instance", "u_narrow")]}, "initial alu state")
+        committed = snapshot(db)
 
-            # A full reparse republishes every module and rebinds the blocks.
-            post(port, FULL_REPARSE)
-            equal(block_state(port, "top", db), before, "full reparse preserves logic blocks")
+        # A restart over the unchanged disk republishes the same analysis and
+        # rebinds the blocks onto the new rows.
+        with service(executable, cwd, manifest, db) as port:
+            equal(block_state(port, "top", db), before, "a restart preserves logic blocks")
+        equal(orphan_counts(db), ZERO_ORPHANS, "the restart leaves no orphans")
 
-            # A single-file reparse that only shifts source ranges keeps them too.
-            advance_mtime(top, TOP_SHIFTED)
-            post(port, FILE_REPARSE, file_body(top.name))
-            equal(block_state(port, "top", db), before,
-                  "single-file reparse preserves logic blocks")
+        # A file edit that only shifts source ranges keeps them too.
+        advance_mtime(top, TOP_SHIFTED)
 
-            # Removing an attributed generate instance drops only that membership.
-            advance_mtime(top, TOP_REDUCED)
-            post(port, FILE_REPARSE, file_body(top.name))
+        def shifted(port):
+            equal(block_state(port, "top", db), before, "a shifted restart preserves logic blocks")
+            equal(orphan_counts(db), ZERO_ORPHANS, "the shifted restart leaves no orphans")
+
+        restart(executable, cwd, manifest, db, shifted)
+        equal(source_state([leaf, manifest]), untouched, "a restart never writes other sources")
+        equal(top.read_text(encoding="utf-8"), TOP_SHIFTED,
+              "a restart never rewrites the published source")
+        require(snapshot(db) != committed, "the shifted restart republished the analysis")
+
+        # Removing an attributed generate instance drops only that membership.
+        advance_mtime(top, TOP_REDUCED)
+
+        def reduced(port):
             _, instances, _ = graph_names(port, "top")
             require("g[1].u" not in instances, "the shrunk loop must retire g[1].u")
             after = block_state(port, "top", db)
@@ -931,50 +960,61 @@ def test_reparse(executable):
                    "members": sorted([("instance", "g[0].u"),
                                       ("block", names["assign"]),
                                       ("logic_block", "alu")])},
-                  "retired generate member is removed from the attribution")
+                  "the retired generate member is removed from the attribution")
             equal(after["control"], {"parent": None,
                                      "members": [("instance", "u_wide")]},
-                  "unrelated memberships survive the reparse")
+                  "unrelated memberships survive the restart")
             equal(after["alu"], {"parent": "datapath",
                                  "members": [("instance", "u_narrow")]},
-                  "child relationship survives the reparse")
-            equal(orphan_counts(db), ZERO_ORPHANS, "reparse leaves no orphans")
+                  "the child relationship survives the restart")
+            equal(orphan_counts(db), ZERO_ORPHANS, "the restart leaves no orphans")
+            return after
 
-            # A failed parse keeps the committed blocks.
-            failed = TOP_REDUCED.replace("endmodule\n", "", 1)
-            require(failed != TOP_REDUCED, "the failing fixture must drop endmodule")
-            advance_mtime(top, failed)
-            baseline = snapshot(db)
-            post(port, FILE_REPARSE, file_body(top.name), expected_status=422)
-            equal(snapshot(db), baseline, "failed reparse preserves the database snapshot")
-            equal(block_state(port, "top", db), after, "failed reparse preserves logic blocks")
+        state = {}
+        with service(executable, cwd, manifest, db) as port:
+            state = reduced(port)
 
-            # A failed write inside the publish transaction also rolls back.
-            advance_mtime(top, TOP_REDUCED)
-            post(port, FILE_REPARSE, file_body(top.name))
-            equal(block_state(port, "top", db), after, "recovered reparse preserves logic blocks")
+        # A failed parse keeps the committed blocks.
+        failed = TOP_REDUCED.replace("endmodule\n", "", 1)
+        require(failed != TOP_REDUCED, "the failing fixture must drop endmodule")
+        advance_mtime(top, failed)
+        committed = snapshot(db)
+        expect_startup_failure(executable, cwd, manifest, db, "invalid RTL in a restart",
+                               diagnostic=str(top))
+        equal(snapshot(db), committed, "a failed restart preserves the database snapshot")
+        equal(orphan_counts(db), ZERO_ORPHANS, "a failed restart leaves no orphans")
+        advance_mtime(top, TOP_REDUCED)
+
+        # A failed write inside the publish transaction also rolls back, and the
+        # blocks it would have rewritten are still the committed ones.
+        committed = snapshot(db)
+        with closing(sqlite3.connect(db)) as conn, conn:
+            conn.execute("""
+                CREATE TRIGGER fail_logic_publish BEFORE INSERT ON nets
+                BEGIN
+                    SELECT RAISE(ABORT, 'fixture logic-block write failure');
+                END
+            """)
+        try:
+            blocked = snapshot(db)
+            expect_startup_failure(executable, cwd, manifest, db, "failing logic-block publish",
+                                   diagnostic="fixture logic-block write failure")
+            # The snapshot includes the trigger, so compare against the state
+            # right before the failed start, not the state before the trigger.
+            equal(snapshot(db), blocked, "a failed publish preserves the database snapshot")
+            equal(orphan_counts(db), ZERO_ORPHANS, "a failed publish leaves no orphans")
+        finally:
             with closing(sqlite3.connect(db)) as conn, conn:
-                conn.execute("""
-                    CREATE TRIGGER fail_logic_publish BEFORE INSERT ON nets
-                    BEGIN
-                        SELECT RAISE(ABORT, 'fixture logic-block write failure');
-                    END
-                """)
-            try:
-                baseline = snapshot(db)
-                post(port, FULL_REPARSE, expected_status=500)
-                equal(snapshot(db), baseline, "failed publish preserves the database snapshot")
-                equal(block_state(port, "top", db), after, "failed publish preserves logic blocks")
-            finally:
-                with closing(sqlite3.connect(db)) as conn, conn:
-                    conn.execute("DROP TRIGGER fail_logic_publish")
-            post(port, FULL_REPARSE)
-            equal(block_state(port, "top", db), after, "recovery after the failed publish")
-            equal(source_state([leaf, manifest]), untouched,
-                  "reparse never writes the untouched sources")
-            equal(top.read_text(encoding="utf-8"), TOP_REDUCED,
-                  "reparse never rewrites the reparsed source")
-        require(db.is_file(), "reparse logic-block calls did not create the database")
+                conn.execute("DROP TRIGGER fail_logic_publish")
+
+        with service(executable, cwd, manifest, db) as port:
+            equal(block_state(port, "top", db), state, "recovery after the failed publish")
+            equal(orphan_counts(db), ZERO_ORPHANS, "recovery leaves no orphans")
+        equal(source_state([leaf, manifest]), untouched,
+              "the restart sequence never writes the untouched sources")
+        equal(top.read_text(encoding="utf-8"), TOP_REDUCED,
+              "the restart sequence never rewrites the published source")
+        require(db.is_file(), "the restart sequence did not create the database")
 
 
 def main():
@@ -983,7 +1023,7 @@ def main():
     executable = parser.parse_args().executable.resolve()
     test_api(executable)
     test_variants(executable)
-    test_reparse(executable)
+    test_restart(executable)
     print("backend logic-block acceptance tests passed")
 
 

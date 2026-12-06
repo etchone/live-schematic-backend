@@ -11,7 +11,7 @@ import sqlite3
 import subprocess
 import tempfile
 
-from test_reparse import file_body, post
+from test_reparse import advance_mtime, restart
 from test_startup_query import check_source, equal, get, require, service, snapshot
 
 
@@ -113,8 +113,6 @@ INNER = """`ifdef GUARD
 `define WIDTH {width}
 `endif
 """
-FILE_REPARSE = "/api/reparse/file"
-FULL_REPARSE = "/api/reparse"
 
 RUN_SEQUENCE = 0
 
@@ -160,6 +158,8 @@ def run_server(executable, cwd, manifest, db, timeout=5):
 def clean_width(executable, directory, width):
     """Start a fresh service on a clean layout and return top's `din` width."""
     project = Path(directory) / "clean"
+    if project.exists():
+        shutil.rmtree(project)
     (project / "inc").mkdir(parents=True)
     (project / "src").mkdir()
     (project / "lists").mkdir()
@@ -218,74 +218,92 @@ def test_preprocess(executable):
             equal(files["included_module"], shared.resolve(), "included module header row")
             require(paths[shared.resolve()] != 0, "header mtime snapshot was not captured")
 
-            changed_shared = SHARED.replace("`define WIDTH 8", "`define WIDTH 12")
-            write_source(shared, changed_shared)
-            write_manifest(manifest, b"+incdir+inc\n+define+USE_WIDE+WIDTH_VALUE=12\nsrc/main.sv\n")
-            write_source(main, "// Slightly edited root file.\n" + MAIN)
-            # A partial reparse re-reads registered headers too, so the result
-            # matches a clean startup on the same disk contents.
-            post(port, FILE_REPARSE, file_body(main.relative_to(project)))
+        # Changing a header and the root together, then restarting, publishes
+        # exactly the disk: the asserted width can only come from the new header.
+        changed_shared = SHARED.replace("`define WIDTH 8", "`define WIDTH 12")
+        write_source(shared, changed_shared)
+        write_manifest(manifest, b"+incdir+inc\n+define+USE_WIDE+WIDTH_VALUE=12\nsrc/main.sv\n")
+        advance_mtime(main, "// Slightly edited root file.\n" + MAIN)
+
+        def header_edit(port):
             equal(width(port, "top", "din"), 12,
-                  "partial reparse refreshes the registered header from disk")
-            post(port, FILE_REPARSE, file_body(shared.relative_to(project)))
-            equal(width(port, "top", "din"), 12, "header reparse keeps the header effect")
-            post(port, FILE_REPARSE, file_body(nested.relative_to(project)))
-            equal(width(port, "top", "din"), 12, "nested reparse does not regress the header")
+                  "a restart republishes the edited header's width")
+            equal(width(port, "included_module", "x"), 12,
+                  "the include-derived module takes the edited header too")
 
-            # A newly referenced header is admitted by a reparse. Before the root
-            # references it, its module must be absent from both the graph and the
-            # published snapshots. A clean startup without the include is checked
-            # against the same basis so this assertion cannot pass vacuously.
-            write_source(new_header, NEW_HEADER)
-            paths, _ = source_rows(db)
-            require(new_header.resolve() not in paths, "new header was published before referencing it")
-            get(port, "/api/modules/from_new_header", expected_status=404)
-            reference = root / "reference-without-new"
-            (reference / "lists").mkdir(parents=True)
-            (reference / "inc").mkdir()
-            (reference / "src").mkdir()
-            shutil.copyfile(main, reference / "src" / "main.sv")
-            for header in (nested, shared):
-                shutil.copyfile(header, reference / "inc" / header.name)
-            (reference / "lists" / "project.f").write_bytes(b"+incdir+inc\n+define+USE_WIDE\nsrc/main.sv\n")
-            with service(executable, reference, Path("lists/project.f"), reference / "ref.db") as ref_port:
-                clean_paths, _ = source_rows(reference / "ref.db")
-                get(ref_port, "/api/modules/from_new_header", expected_status=404)
-            equal({path for path in clean_paths if path.parent == (reference / "inc").resolve()},
-                  {(reference / "inc" / nested.name).resolve(), (reference / "inc" / shared.name).resolve()},
-                  "a clean startup admits only the headers it actually includes")
+        restart(executable, project, manifest.relative_to(project), db, header_edit)
 
-            # The product semantic is that a single-file reparse admits and
-            # publishes newly reachable headers, like a clean startup.
-            write_source(main, MAIN_WITH_NEW)
-            write_manifest(manifest, b"+incdir+inc\n+define+USE_WIDE\nsrc/main.sv\n")
-            paths, _ = source_rows(db)
-            require(new_header.resolve() not in paths, "new header was published before referencing it")
+        # A header that the root does not include yet must be absent from both
+        # the graph and the published snapshots.  A clean startup without the
+        # include is checked against the same basis, so this cannot pass
+        # vacuously.
+        write_source(new_header, NEW_HEADER)
+        paths, _ = source_rows(db)
+        require(new_header.resolve() not in paths, "new header was published before referencing it")
+
+        def before_reference(port):
             get(port, "/api/modules/from_new_header", expected_status=404)
-            post(port, FILE_REPARSE, file_body(main.relative_to(project)))
+
+        restart(executable, project, manifest.relative_to(project), db, before_reference)
+        reference = root / "reference-without-new"
+        (reference / "lists").mkdir(parents=True)
+        (reference / "inc").mkdir()
+        (reference / "src").mkdir()
+        shutil.copyfile(main, reference / "src" / "main.sv")
+        for header in (nested, shared):
+            shutil.copyfile(header, reference / "inc" / header.name)
+        (reference / "lists" / "project.f").write_bytes(b"+incdir+inc\n+define+USE_WIDE\nsrc/main.sv\n")
+        with service(executable, reference, Path("lists/project.f"), reference / "ref.db") as ref_port:
+            clean_paths, _ = source_rows(reference / "ref.db")
+            get(ref_port, "/api/modules/from_new_header", expected_status=404)
+        equal({path for path in clean_paths if path.parent == (reference / "inc").resolve()},
+              {(reference / "inc" / nested.name).resolve(),
+               (reference / "inc" / shared.name).resolve()},
+              "a clean startup admits only the headers it actually includes")
+
+        # Referencing the header and restarting admits it, exactly as a clean
+        # startup on the same disk would.
+        write_source(main, MAIN_WITH_NEW)
+        write_manifest(manifest, b"+incdir+inc\n+define+USE_WIDE\nsrc/main.sv\n")
+
+        def admits_new(port):
             paths, files = source_rows(db)
-            require(new_header.resolve() in paths, f"partial reparse did not publish the new header: {sorted(paths)}")
-            equal(width(port, "top", "din"), 12, "partial reparse keeps the root width")
-            equal(files["from_new_header"], new_header.resolve(), "module defined in new.svh is published")
-            equal(width(port, "from_new_header", "p"), 3, "new.svh NEW_WIDTH drives its own module")
+            require(new_header.resolve() in paths,
+                    f"the restart did not publish the new header: {sorted(paths)}")
+            equal(width(port, "top", "din"), 12, "the restart keeps the root width")
+            equal(files["from_new_header"], new_header.resolve(),
+                  "the module defined in new.svh is published")
+            equal(width(port, "from_new_header", "p"), 3,
+                  "new.svh NEW_WIDTH drives its own module")
             check_source(get(port, "/api/modules/from_new_header/source"), db, new_header, 2, 3,
                          "module defined in the new header")
-            # Editing the header and reparsing only that file changes its port
-            # without touching main.sv.
-            write_source(new_header, NEW_HEADER_EDITED)
-            post(port, FILE_REPARSE, file_body(new_header.relative_to(project)))
-            equal(width(port, "from_new_header", "p"), 6, "single-file header reparse rereads new.svh")
-            equal(width(port, "top", "din"), 12, "header reparse leaves the root graph untouched")
-            equal(post(port, FULL_REPARSE, None), {"status": "ok"}, "full reparse after admitting new.svh")
 
-            # A newly reachable dependency is admitted by a partial reparse just
-            # as by a clean startup, so the published project stays equivalent.
-            write_source(outside, "module outside; endmodule\n")
-            write_source(nested, "`include \"shared.svh\"\n`include \"outside.svh\"\n")
-            post(port, FILE_REPARSE, file_body(nested.relative_to(project)))
+        restart(executable, project, manifest.relative_to(project), db, admits_new)
+
+        # Editing the header and restarting changes its port while the root
+        # graph, whose source did not change, stays the same.
+        write_source(new_header, NEW_HEADER_EDITED)
+
+        def header_only_edit(port):
+            equal(width(port, "from_new_header", "p"), 6,
+                  "the restart rereads the edited new.svh")
+            equal(width(port, "top", "din"), 12,
+                  "the edited header leaves the root graph alone")
+
+        restart(executable, project, manifest.relative_to(project), db, header_only_edit)
+
+        # A newly reachable dependency is admitted by a restart, so the
+        # published project stays equivalent to a clean startup.
+        write_source(outside, "module outside; endmodule\n")
+        write_source(nested, "`include \"shared.svh\"\n`include \"outside.svh\"\n")
+
+        def new_dependency(port):
             paths, _ = source_rows(db)
-            require(outside.resolve() in paths, "partial reparse did not admit the new dependency")
-            equal(width(port, "top", "din"), 12, "new dependency keeps the existing graph")
+            require(outside.resolve() in paths,
+                    "the restart did not admit the new dependency")
+            equal(width(port, "top", "din"), 12, "the new dependency keeps the existing graph")
+
+        restart(executable, project, manifest.relative_to(project), db, new_dependency)
 
         # A header that declares a type (via a macro) used by a module in
         # another file is admitted and published, and editing it changes that
@@ -301,15 +319,18 @@ def test_preprocess(executable):
         write_source(macro_root, "`include \"shared_width.svh\"\nmodule holder(output logic [`SHARED_BITS-1:0] z);\nendmodule\n")
         macro_manifest = macro_project / "macro.f"
         macro_manifest.write_text("+incdir+inc\n+define+WIDE_SHARED\nsrc/main.sv\nsrc/user.sv\n", encoding="utf-8")
-        with service(executable, macro_project, Path("macro.f"), macro_project / "macro.db") as port:
-            equal(width(port, "shared_width", "s"), 7, "type from a header defines another file's port")
-            paths, _ = source_rows(macro_project / "macro.db")
+        macro_db = macro_project / "macro.db"
+        with service(executable, macro_project, Path("macro.f"), macro_db) as port:
+            equal(width(port, "shared_width", "s"), 7,
+                  "a type from a header defines another file's port")
+            paths, _ = source_rows(macro_db)
             require(macro_header.resolve() in paths, "macro-only header was not admitted")
-            post(port, FILE_REPARSE, file_body(macro_root.relative_to(macro_project)))
-            equal(width(port, "shared_width", "s"), 7, "header reparse keeps the cross-file type")
-            write_source(macro_header, SHARED_WIDTH_EDITED)
-            post(port, FILE_REPARSE, file_body(macro_header.relative_to(macro_project)))
-            equal(width(port, "shared_width", "s"), 9, "header reparse updates the other module's port")
+        # Editing the header and restarting updates the other module's port,
+        # although that module's own source did not change.
+        write_source(macro_header, SHARED_WIDTH_EDITED)
+        restart(executable, macro_project, Path("macro.f"), macro_db,
+                lambda port: equal(width(port, "shared_width", "s"), 9,
+                                   "the restart updates the other module's port from the header"))
 
         # The included-but-uninstantiated header is admitted and queryable.
         # Current semantics: a header that only declares an uninstantiated module
@@ -350,17 +371,22 @@ def test_preprocess(executable):
         iso_db = iso / "isolation.db"
         with service(executable, iso, Path("isolation.f"), iso_db) as port:
             equal(width(port, "top", "din"), 25, "isolation fixture baseline")
-            write_source(iso_a, ISOLATION_A.replace("`define WIDTH 25", "`define WIDTH 22"))
-            write_source(iso_b, ISOLATION_B.replace("`define WIDTH 33", "`define WIDTH 23"))
-            write_source(iso_main, ISOLATION_NESTED_FIRST)
-            equal(post(port, FULL_REPARSE, None), {"status": "ok"}, "full reparse after the root edit")
-            # b.svh is reachable only through mega.svh, so the last define wins.
-            # The invariant is equivalence with a clean startup, not a literal.
-            expected = 23 if "`define WIDTH 33" in ISOLATION_B else 22
-            with service(executable, iso, Path("isolation.f"), iso / "reference.db") as reference:
-                clean = width(reference, "top", "din")
-            equal(width(port, "top", "din"), clean,
-                  f"full reparse must match clean startup (expected {expected}, clean {clean})")
+        write_source(iso_a, ISOLATION_A.replace("`define WIDTH 25", "`define WIDTH 22"))
+        write_source(iso_b, ISOLATION_B.replace("`define WIDTH 33", "`define WIDTH 23"))
+        write_source(iso_main, ISOLATION_NESTED_FIRST)
+        # b.svh is reachable only through mega.svh, so the last define wins.
+        # The invariant is equivalence with a clean startup, not a literal.
+        expected = 23 if "`define WIDTH 33" in ISOLATION_B else 22
+        with service(executable, iso, Path("isolation.f"), iso / "reference.db") as reference:
+            clean = width(reference, "top", "din")
+        note = []
+
+        def isolated(port):
+            note.append(width(port, "top", "din"))
+
+        restart(executable, iso, Path("isolation.f"), iso_db, isolated)
+        equal(note, [clean],
+              f"the restart must match a clean startup (expected {expected}, clean {clean})")
         # Malformed options fail with the file list location and create no database.
         cases = (("+define+", 2), ("+incdir+missing", 2), ("+unknown+value", 2), ("+incdir+inc+", 2),
                  ("-y", 2))
@@ -425,11 +451,15 @@ def named(items, context):
     equal(len(result), len(items), f"{context} unique names")
     return result
 
-def test_partial_matches_clean(executable):
-    """A partial reparse re-reads registered headers, so its result matches a
-    clean startup of the same disk. Editing an unselected source still waits
-    for that source to be selected."""
-    with tempfile.TemporaryDirectory(prefix="live-schematic-partial-") as directory:
+def test_restart_matches_clean(executable):
+    """After every edit, a restart matches a clean startup of the same disk.
+
+    The deleted partial reparse existed to make one file's edit match a clean
+    startup.  A restart is a clean startup by construction, so what is still
+    worth proving is that the *committed database* a restart leaves behind is
+    the one a clean startup produces, edit of any file included.
+    """
+    with tempfile.TemporaryDirectory(prefix="live-schematic-restart-clean-") as directory:
         base = Path(directory).resolve()
         project = base / "project"
         (project / "inc").mkdir(parents=True)
@@ -443,21 +473,27 @@ def test_partial_matches_clean(executable):
         inner.write_text(INNER.format(width=8), encoding="utf-8")
         manifest = project / "lists" / "project.f"
         manifest.write_text("+incdir+inc\n+define+NESTED+GUARD\nsrc/main.sv\n", encoding="utf-8")
-        with service(executable, project, manifest.relative_to(project), project / "p.db") as port:
-            equal(width(port, "top", "din"), 8, "initial nested width")
-            for width, target in ((22, "inc/inner.svh"), (25, "inc/outer.svh"),
-                                  (31, "src/main.sv"), (40, "inc/inner.svh")):
-                inner.write_text(INNER.format(width=width), encoding="utf-8")
-                if width == 40:
-                    outer.write_text("// Also edit the depending header.\n" + OUTER, encoding="utf-8")
-                post(port, FILE_REPARSE, file_body(target))
-                equal(width(port, "top", "din"), clean_width(executable, base, width),
-                      f"partial reparse via {target} at width {width} matches a clean startup")
+        db = project / "p.db"
 
-            main.write_text("// Unselected source edit.\n" + NESTED_MAIN, encoding="utf-8")
-            post(port, FILE_REPARSE, file_body(outer.relative_to(project)))
-            equal(width(port, "top", "din"), clean_width(executable, base, 40),
-                  "unselected source edit is not applied")
+        with service(executable, project, manifest.relative_to(project), db) as port:
+            equal(width(port, "top", "din"), 8, "initial nested width")
+
+        inner.write_text(INNER.format(width=22), encoding="utf-8")
+        restart(executable, project, manifest.relative_to(project), db,
+                lambda port: equal(width(port, "top", "din"), clean_width(executable, base, 22),
+                                   "editing inner.svh matches a clean startup"))
+        outer.write_text(OUTER)
+        inner.write_text(INNER.format(width=25), encoding="utf-8")
+        restart(executable, project, manifest.relative_to(project), db,
+                lambda port: equal(width(port, "top", "din"), clean_width(executable, base, 25),
+                                   "editing inner.svh through outer.svh matches a clean startup"))
+        main.write_text(NESTED_MAIN + "// A root comment shifts nothing in the graph.\n")
+        inner.write_text(INNER.format(width=31), encoding="utf-8")
+        # Both files change: a restart sees both, exactly as a clean startup does.
+        clean = clean_width(executable, base, 31)
+        restart(executable, project, manifest.relative_to(project), db,
+                lambda port: equal(width(port, "top", "din"), clean,
+                                   "the root and the header change together"))
 
 
 def test_duplicate_defines(executable):

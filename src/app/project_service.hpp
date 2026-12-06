@@ -14,14 +14,6 @@
 
 namespace live_schematic {
 
-class ReparseError : public std::runtime_error {
-public:
-    enum class Kind { not_found, invalid_source };
-
-    ReparseError(Kind kind, const std::string& message) : std::runtime_error(message), kind(kind) {}
-    const Kind kind;
-};
-
 class ProjectService {
 public:
     ProjectService(std::filesystem::path filelist, std::filesystem::path database);
@@ -58,17 +50,8 @@ public:
     // that is neither an object nor null.
     void put_layout(const std::string& module, const std::map<std::string, std::string>& parameters,
                     const nlohmann::json& body);
-    void reparse();
-    void reparse_file(const std::filesystem::path& file);
 
 private:
-    void publish(std::vector<Module> modules, const std::vector<SourceSnapshot>& headers);
-
-    const std::filesystem::path filelist_;
-    Filelist filelist_options_;
-    std::vector<SourceSnapshot> sources_;
-    std::vector<SourceDeclaration> declarations_;
-    std::vector<SourceSnapshot> headers_;
     std::unique_ptr<Storage> storage_;
     mutable std::mutex mutex_;
 };

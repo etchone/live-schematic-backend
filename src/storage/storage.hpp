@@ -30,9 +30,12 @@ public:
 class Storage {
 public:
     explicit Storage(const std::filesystem::path& database);
-    // Replaces the published analysis. declarations is the start-up module scan
-    // of the ordinary sources; it is written in the same transaction and is
-    // only read back by the index, never by the analysis itself.
+    // Publishes the analysis incrementally, in one transaction. A source file is
+    // upserted by path; each module variant in modules has its whole graph
+    // replaced and no other module is touched. Layouts and the logic blocks of
+    // the replaced variants are carried over by name. declarations is the
+    // start-up module scan of the ordinary sources; it is written in the same
+    // transaction and is only read back by the index, never by the analysis.
     void publish(const std::vector<SourceSnapshot>& sources,
                  const std::vector<SourceDeclaration>& declarations,
                  const std::vector<Module>& modules);

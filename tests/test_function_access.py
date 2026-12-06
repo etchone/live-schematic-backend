@@ -17,7 +17,7 @@ import re
 import sqlite3
 import tempfile
 
-from test_reparse import advance_mtime, file_body, post
+from test_reparse import advance_mtime, restart
 from test_signal_analysis import expect_version
 from test_startup_query import check_source, equal, get, named, require, service, snapshot
 
@@ -72,7 +72,6 @@ require(DUP_CALL != FUNCS, "the duplicate-call fixture must add a second pick ca
 
 MODULE = "funcs"
 GRAPH = "/api/modules/"
-FILE_REPARSE = "/api/reparse/file"
 # layout is the whole-variant canvas document, added by the module-layout node.
 MODULE_FIELDS = {"name", "source", "ports", "instances", "nets", "blocks", "domains",
                  "parameters", "logic_blocks", "layout"}
@@ -409,12 +408,18 @@ def test_function_access(executable):
             check_graph(port, db, source)
             check_missing(port, db)
             initial_mtime = source_mtimes(db)[source]
-            advance_mtime(source, DUP_CALL)
-            post(port, FILE_REPARSE, file_body(source))
+
+        # The only republish path is a restart, so the edit and the restart are
+        # one step: the second start must analyse the duplicate-call source.
+        advance_mtime(source, DUP_CALL)
+
+        def duplicate_call(port):
             require(source_mtimes(db)[source] != initial_mtime,
-                    "single-file reparse published the duplicate-call source")
+                    "the restart published the duplicate-call source")
             check_graph(port, db, source)
             check_missing(port, db)
+
+        restart(executable, cwd, manifest, db, duplicate_call)
         expect_version(db, 9)
         require(db.is_file(), "function access queries did not create the database")
 

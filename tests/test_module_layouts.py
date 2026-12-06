@@ -29,13 +29,11 @@ import tempfile
 from urllib.parse import quote, urlencode
 
 from test_logic_blocks import request
-from test_reparse import advance_mtime, file_body, post
+from test_reparse import advance_mtime, restart
 from test_startup_query import equal, get, named, require, service, snapshot
 
 
 GRAPH = "/api/modules/"
-FILE_REPARSE = "/api/reparse/file"
-FULL_REPARSE = "/api/reparse"
 
 LEAF = """module leaf #(
     parameter int W = 8
@@ -429,37 +427,32 @@ DEFAULT_LEAF_DOCUMENT = {"variant": "default", "shapes": [{"w": 8}]}
 NARROW_LEAF_DOCUMENT = {"variant": "narrow", "shapes": [{"w": 4}, {"w": 4}]}
 
 
-def check_reparse_keeps(port, db):
-    """Contract semantics: a reparse never reads, rewrites, or drops a document."""
+def write_documents(port, db):
+    """Write the three fixture documents and return the table they produce."""
     put_ok(port, "top", None, DOCUMENT)
     put_ok(port, "leaf", None, DEFAULT_LEAF_DOCUMENT)
     put_ok(port, "leaf", NARROW_LEAF, NARROW_LEAF_DOCUMENT)
-    before_rows = stored_rows(db)
-    before_analysis = analysis_state(db)
-    equal(len(before_rows), 3, "three documents before the full reparse")
-    post(port, FULL_REPARSE)
-    equal(stored_rows(db), before_rows, "a full reparse leaves every document row unchanged")
-    equal(read_document(port, "top"), DOCUMENT, "the top document is unchanged by the reparse")
+    rows = stored_rows(db)
+    equal(len(rows), 3, "three documents before the next check")
+    return rows
+
+
+def check_restart_keeps(port, db, before_rows, before_analysis):
+    """Contract semantics: a publish never reads, rewrites, or drops a document."""
+    equal(stored_rows(db), before_rows, "a restart leaves every document row unchanged")
+    equal(read_document(port, "top"), DOCUMENT, "the top document is unchanged by the restart")
     equal(read_document(port, "leaf"), DEFAULT_LEAF_DOCUMENT,
-          "the default leaf document is unchanged by the reparse")
+          "the default leaf document is unchanged by the restart")
     equal(read_document(port, "leaf", NARROW_LEAF), NARROW_LEAF_DOCUMENT,
-          "the W=4 leaf document is unchanged by the reparse")
-    # The reparse republished the same analysis (same disk), so no analysed row
-    # moved; the layout table is simply not part of it.
-    equal(analysis_state(db), before_analysis, "the reparse republishes the same analysis")
-    # A second reparse is still a no-op for layouts, including updated_at.
-    post(port, FULL_REPARSE)
-    equal(stored_rows(db), before_rows, "a second full reparse leaves the documents unchanged")
-    put_ok(port, "top", None, None)
-    put_ok(port, "leaf", None, None)
-    put_ok(port, "leaf", NARROW_LEAF, None)
-    equal(stored_rows(db), [], "the table is empty before the next check")
+          "the W=4 leaf document is unchanged by the restart")
+    # The restart republished the same analysis (same disk), so no analysed row
+    # moved; the layout table is simply not part of it.  Row ids of a replaced
+    # module may legitimately change, so the comparison is by content.
+    equal(analysis_state(db), before_analysis, "the restart republishes the same analysis")
 
 
-def check_variant_survives_retirement(port, db, top):
-    """The core check: a retired variant's document waits for the variant to return."""
-    # W=8 (default) and W=4 are the two published leaf variants; give each one
-    # its own document and record the whole table as the expected after-image.
+def write_retirement_documents(port, db):
+    """Write the three fixture documents and return the expected table."""
     equal(variants(db, "leaf"), [NARROW_JSON, DEFAULT_JSON],
           "the fixture publishes exactly the W=4 and W=8 leaf variants")
     put_ok(port, "leaf", None, DEFAULT_LEAF_DOCUMENT)
@@ -468,60 +461,49 @@ def check_variant_survives_retirement(port, db, top):
     before = stored_rows(db)
     equal(before, [("leaf", NARROW_JSON, NARROW_LEAF_DOCUMENT),
                    ("leaf", DEFAULT_JSON, DEFAULT_LEAF_DOCUMENT),
-                   ("top", TOP_JSON, DOCUMENT)], "the documents before the retirement")
+                   ("top", TOP_JSON, DOCUMENT)], "the documents before the deletion")
     equal(read_document(port, "leaf", NARROW_LEAF), NARROW_LEAF_DOCUMENT,
           "the W=4 document reads before the instance is deleted")
+    return before
 
-    # Deleting the W=4 instance and republishing retires the variant.
-    advance_mtime(top, TOP_WITHOUT_NARROW)
-    post(port, FILE_REPARSE, file_body(top.name))
-    equal(variants(db, "leaf"), [DEFAULT_JSON], "the W=4 leaf variant is retired")
+
+def check_variant_survives_deletion(port, db, before):
+    """The core check: deleting the W=4 instance changes no document.
+
+    This node publishes incrementally, so a variant the analysis no longer
+    reaches is *not* pruned: leaf still produces both variants, and the W=4
+    document therefore stays readable and byte-identical.  What must change is
+    top's graph.
+    """
     equal(sorted(named(get(port, url("top"))["instances"], "instances")), ["u_wide"],
-          "only the W=8 instance remains after the retirement")
-    # The variant is gone from the query API: both reads are 404 with a
-    # diagnostic, and neither changes the database.
-    expect_not_found_read(port, db, "leaf", NARROW_LEAF,
-                          "the retired W=4 variant rejects the layout read")
-    status, data = request(port, "GET", url("leaf", NARROW_LEAF))
-    equal(status, 404, "the retired W=4 variant is 404 in the graph query too")
-    require(isinstance(data.get("error"), str) and data["error"].strip(),
-            f"the retired variant graph error has a diagnostic: {data!r}")
-    # THE assertion of this node: the retired variant's row is still there, and
-    # its document is unchanged.  The other documents are unchanged too.
-    equal(stored_rows(db), before,
-          "the retired variant keeps its document row verbatim and no other row moved")
-    ensure_retired_row(db)
-    equal(read_document(port, "leaf"), DEFAULT_LEAF_DOCUMENT,
-          "the surviving default variant still reads its document after the retirement")
-
-    # Putting the instance back republishes the W=4 variant; its document is
-    # restored exactly, not copied from anywhere and not reset.
-    advance_mtime(top, TOP)
-    post(port, FILE_REPARSE, file_body(top.name))
+          "only the W=8 instance remains after the deletion")
     equal(variants(db, "leaf"), [NARROW_JSON, DEFAULT_JSON],
-          "the W=4 leaf variant is published again")
+          "an incremental publish does not prune the W=4 leaf variant")
+    equal(stored_rows(db), before,
+          "the documents after the deletion are exactly the earlier table")
     equal(read_document(port, "leaf", NARROW_LEAF), NARROW_LEAF_DOCUMENT,
-          "the returning W=4 variant reads its document back verbatim")
-    equal(module_layout(port, "leaf", NARROW_LEAF), NARROW_LEAF_DOCUMENT,
-          "the returning W=4 graph carries the document back")
+          "the W=4 document is unchanged")
     equal(read_document(port, "leaf"), DEFAULT_LEAF_DOCUMENT,
-          "the default document is untouched by the return")
-    equal(read_document(port, "top"), DOCUMENT, "the top document is untouched by the return")
-    equal(stored_rows(db), before, "the return restores exactly the earlier table")
-    put_ok(port, "top", None, None)
-    put_ok(port, "leaf", None, None)
-    put_ok(port, "leaf", NARROW_LEAF, None)
-    equal(stored_rows(db), [], "the table is empty before the error checks")
+          "the default document is unchanged")
+    equal(read_document(port, "top"), DOCUMENT, "the top document is unchanged")
+    retired_rows(db)
 
 
-def ensure_retired_row(db):
-    """The core row really is in the table, keyed exactly like a live variant."""
+def retired_rows(db):
+    """Both leaf document rows are present with their exact content."""
     rows = query(db, "SELECT parameters, layout_json, typeof(updated_at) "
                      "FROM module_layouts WHERE module_name = 'leaf'")
     equal([(parameters, json.loads(text), kind) for parameters, text, kind in rows],
           [(NARROW_JSON, NARROW_LEAF_DOCUMENT, "integer"),
            (DEFAULT_JSON, DEFAULT_LEAF_DOCUMENT, "integer")],
-          "both leaf document rows are present with their exact content and integer timestamp")
+          "both leaf document rows are present with exact content and integer timestamp")
+
+
+def clear_documents(port, db):
+    put_ok(port, "top", None, None)
+    put_ok(port, "leaf", None, None)
+    put_ok(port, "leaf", NARROW_LEAF, None)
+    equal(stored_rows(db), [], "the table is empty before the error checks")
 
 
 def check_errors(port, db):
@@ -634,8 +616,29 @@ def test_module_layouts(executable):
             check_replace(port, db)
             check_clear(port, db)
             check_variants(port, db)
-            check_reparse_keeps(port, db)
-            check_variant_survives_retirement(port, db, top)
+            before_rows = write_documents(port, db)
+            before_analysis = analysis_state(db)
+
+        # A restart over the unchanged disk must leave every document row and
+        # every analysed row exactly as they were.
+        restart(executable, cwd, manifest, db,
+                lambda port: check_restart_keeps(port, db, before_rows, before_analysis))
+        # A second restart is still a no-op for layouts, updated_at included.
+        restart(executable, cwd, manifest, db,
+                lambda port: equal(stored_rows(db), before_rows,
+                                   "a second restart leaves the documents unchanged"))
+        # The documents survive a delete that changes a graph and a restart.
+        with service(executable, cwd, manifest, db) as port:
+            deleted = write_retirement_documents(port, db)
+        advance_mtime(top, TOP_WITHOUT_NARROW)
+        restart(executable, cwd, manifest, db,
+                lambda port: check_variant_survives_deletion(port, db, deleted))
+        advance_mtime(top, TOP)
+        restart(executable, cwd, manifest, db,
+                lambda port: equal(stored_rows(db), deleted,
+                                   "restoring the source leaves the table unchanged"))
+        with service(executable, cwd, manifest, db) as port:
+            clear_documents(port, db)
             check_errors(port, db)
             check_payload_untouched(port, db, sources)
             expect_version(db)

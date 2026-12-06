@@ -13,7 +13,7 @@ import tempfile
 from urllib.parse import quote, urlencode
 
 from test_logic_blocks import request
-from test_reparse import advance_mtime, file_body, post
+from test_reparse import advance_mtime, restart
 from test_signal_analysis import expect_version
 from test_startup_query import equal, get, named, raw_get, require, service, snapshot
 
@@ -83,8 +83,6 @@ NET_LAYOUT = {"points": [[1, 2], [3, 4]]}
 NARROW_NET_LAYOUT = {"points": [[8, 9], [10, 11]]}
 TYPED_INSTANCE_LAYOUT = {"x": 51, "y": 62}
 TYPED_NET_LAYOUT = {"points": [[5, 6], [7, 8]]}
-FILE_REPARSE = "/api/reparse/file"
-FULL_REPARSE = "/api/reparse"
 
 
 def module_url(name, **parameters):
@@ -365,6 +363,14 @@ def assert_variant_parameters(port, db):
           "the layout fixture publishes the three leaf variants")
 
 
+def check_rows_unchanged(db, leaf_documents, top_document):
+    """The document table is exactly the expected map, keyed by variant."""
+    equal(variant_documents(db, "leaf"), leaf_documents,
+          "the leaf documents are exactly the ones written")
+    equal(variant_documents(db, "top"), {"{}": top_document},
+          "the top document is the one written")
+
+
 def check_layouts(port, db):
     """Layout documents belong to one parameter variant and never leak."""
     # Every assertion below reads the same three leaf variants by name, so
@@ -376,9 +382,8 @@ def check_layouts(port, db):
     for parameters in (DEFAULT_PARAMETERS, NARROW_PARAMETERS, TYPED_PARAMETERS):
         equal(raw_get(port, layout_document_url("leaf", parameters)),
           (200, None), f"the {parameters} variant reads null, not 404")
-    # A full reparse of an empty layout table keeps it empty.
-    post(port, FULL_REPARSE)
-    equal(variant_documents(db, "leaf"), {}, "a reparse creates no document")
+    # An empty layout table stays empty: nothing is created from the analysis.
+    equal(variant_documents(db, "leaf"), {}, "the layout table starts empty")
 
     # The core assertion of this node: each variant keeps its own document.
     # Three variants of the same module get three different documents.
@@ -398,15 +403,7 @@ def check_layouts(port, db):
           "top stores its document in its only variant")
 
     # A publish never reads, rewrites, or prunes the document table.
-    post(port, FULL_REPARSE)
-    check_document(port, DEFAULT_PARAMETERS, NET_LAYOUT, "default layout after the reparse")
-    check_document(port, NARROW_PARAMETERS, NARROW_NET_LAYOUT,
-                   "narrow layout after the reparse")
-    check_document(port, TYPED_PARAMETERS, TYPED_NET_LAYOUT, "typed layout after the reparse")
-    equal(variant_documents(db, "leaf"), expected,
-          "the reparsed leaf documents are exactly the ones written")
-    equal(variant_documents(db, "top"), {"{}": INSTANCE_LAYOUT},
-          "the reparsed top document is the one written")
+    check_rows_unchanged(db, expected, INSTANCE_LAYOUT)
 
     # Replacing one variant's document leaves the other two alone.
     replacement = {"variant": "default, redrawn"}
@@ -426,36 +423,36 @@ def check_layouts(port, db):
           "only the default variant's document changed")
 
 
-def check_reparse(port, db, top_source):
-    before = get(port, module_url("leaf"))
-    advance_mtime(top_source, TOP_NARROW)
-    post(port, FILE_REPARSE, file_body(top_source.name))
-    expect_failure(port, module_url("leaf", W="4"), 404, db, "retired variant")
-    narrow = check_module(get(port, module_url("leaf", W="2")), "leaf",
-                          {"W": "2", "D": "4", "T": "logic[7:0]"},
-                          {"din": 2, "dout": 4, "tin": 8, "tout": 8}, "new variant")
-    equal(narrow["source"], before["source"], "new variant keeps the module source")
-    equal(get(port, module_url("leaf")), before, "default variant is unchanged by the reparse")
-    equal(variants(db, "leaf"), ({DEFAULT_JSON, TYPED_JSON, W2_JSON},
-                                 [DEFAULT_JSON]), "retired variant rows are replaced")
+def check_after_variant_change(port, db, before_leaf):
+    """The narrow instance now binds W=2; documents keep their variants."""
+    check_module(get(port, module_url("leaf", W="2")), "leaf",
+                 {"W": "2", "D": "4", "T": "logic[7:0]"},
+                 {"din": 2, "dout": 4, "tin": 8, "tout": 8}, "new variant")
+    equal(get(port, module_url("leaf", W="2"))["source"], before_leaf["source"],
+          "the W=2 variant is elaborated from the same module source")
+    # Both the W=4 and the W=2 variant exist: an incremental publish replaces
+    # the variants it produces and never prunes one it no longer reaches.
+    equal(variants(db, "leaf"), ({DEFAULT_JSON, NARROW_JSON, TYPED_JSON, W2_JSON},
+                                 [DEFAULT_JSON]),
+          "the W=4 variant is kept and the W=2 variant is added")
     equal(instance_target(db, "top", "u_narrow"),
           ('{"D":"4","T":"logic[7:0]","W":"2"}', "leaf",
-           '{"D":"4","T":"logic[7:0]","W":"2"}'), "reparsed instance target")
-    # The retired variant's document is not copied to the new variant and the
-    # surviving variants keep exactly what they held before the reparse.  The
-    # document keyed by the retired parameter text stays in the table, because
-    # module_layouts has no foreign key and a reparse never prunes it.
+           '{"D":"4","T":"logic[7:0]","W":"2"}'), "the instance now names the W=2 variant")
+    # Every document keeps its own variant, including the W=4 document whose
+    # variant the edit no longer instantiates.
     check_document(port, {"W": "2", "D": "4", "T": "logic[7:0]"}, None,
-                   "new variant layout")
+                   "the new variant has no document of its own")
     check_document(port, DEFAULT_PARAMETERS, {"variant": "default, redrawn"},
                    "default layout after the variant change")
+    check_document(port, NARROW_PARAMETERS, NARROW_NET_LAYOUT,
+                   "W=4 layout after the variant change")
     check_document(port, TYPED_PARAMETERS, TYPED_NET_LAYOUT,
                    "typed layout after the variant change")
     equal(variant_documents(db, "leaf"), {
         DEFAULT_JSON: {"variant": "default, redrawn"},
         NARROW_JSON: NARROW_NET_LAYOUT,
         TYPED_JSON: TYPED_NET_LAYOUT,
-    }, "the surviving variants keep their own documents and the retired one keeps its row")
+    }, "every variant keeps its own document, and the W=2 variant has none")
     equal(variant_documents(db, "top"), {"{}": INSTANCE_LAYOUT},
           "the top document is untouched by the variant change")
 
@@ -473,7 +470,25 @@ def test_parameter_variants(executable):
         with service(executable, cwd, manifest, db) as port:
             check_initial(port, db)
             check_layouts(port, db)
-            check_reparse(port, db, top_source)
+            before_leaf = get(port, module_url("leaf"))
+
+        # A restart over the unchanged disk keeps every variant and document.
+        restart(executable, cwd, manifest, db,
+                lambda port: (check_rows_unchanged(
+                    db,
+                    {DEFAULT_JSON: {"variant": "default, redrawn"},
+                     NARROW_JSON: NARROW_NET_LAYOUT,
+                     TYPED_JSON: TYPED_NET_LAYOUT},
+                    INSTANCE_LAYOUT),
+                    equal(variants(db, "leaf"),
+                          ({DEFAULT_JSON, NARROW_JSON, TYPED_JSON}, [DEFAULT_JSON]),
+                          "a restart keeps exactly the published leaf variants")))
+
+        # Changing the instance's parameter publishes a new variant.  Only a
+        # restart can republish, so the edit and the restart are one step.
+        advance_mtime(top_source, TOP_NARROW)
+        restart(executable, cwd, manifest, db,
+                lambda port: check_after_variant_change(port, db, before_leaf))
         check_schema(db)
         require(db.is_file(), "variant queries did not create the database")
 

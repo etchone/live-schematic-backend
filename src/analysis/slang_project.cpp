@@ -311,7 +311,7 @@ AnalysisResult analyze_project(const std::vector<SourceSnapshot>& sources,
                                const std::vector<SourceSnapshot>& headers,
                                const std::vector<std::filesystem::path>& include_dirs,
                                const std::vector<std::string>& defines,
-                               bool discover_headers, bool allow_missing_modules) {
+                               bool discover_headers) {
     slang::SourceManager manager;
     // Admitted snapshots are parsed as design files, so include lookup uses
     // their in-memory text and never reopens them from disk.
@@ -378,6 +378,12 @@ AnalysisResult analyze_project(const std::vector<SourceSnapshot>& sources,
         check_errors(trees.back()->diagnostics(), manager);
     }
 
+    // Every module this design defines is elaborated as a top in its own right,
+    // so each one is published with its default parameters and stays queryable
+    // even when the design only ever instantiates it with overrides. Leaving the
+    // top choice to Slang would drop such a module's default variant. A later
+    // node replaces the whole project pass with one request-scoped elaboration
+    // of the requested top.
     slang::Bag all_options;
     all_options.set(preprocessor);
     CompilationOptions options;
@@ -387,13 +393,18 @@ AnalysisResult analyze_project(const std::vector<SourceSnapshot>& sources,
         for (const auto* symbol : definitions.getDefinitions()) {
             if (symbol->kind != SymbolKind::Definition) continue;
             const auto& def = symbol->as<DefinitionSymbol>();
+            // A module with a required parameter cannot be elaborated on its own,
+            // so only a module that every parameter defaults can be this kind of
+            // top; the others are still published through their instantiators.
             if (def.definitionKind == DefinitionKind::Module &&
                 std::ranges::all_of(def.parameters, &DefinitionSymbol::ParameterDecl::hasDefault)) {
                 options.topModules.insert(def.name);
             }
         }
     }
-    if (allow_missing_modules) options.flags |= CompilationFlags::IgnoreUnknownModules;
+    // A design module that refers to a missing module still compiles, so the
+    // rest of the graph is published.
+    options.flags |= CompilationFlags::IgnoreUnknownModules;
     all_options.set(options);
     Compilation compilation(all_options);
     for (const auto& tree : trees) compilation.addSyntaxTree(tree);

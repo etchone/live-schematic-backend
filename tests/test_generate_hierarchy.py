@@ -20,7 +20,7 @@ import tempfile
 from http.client import HTTPConnection
 from urllib.parse import quote
 
-from test_reparse import advance_mtime, file_body, post
+from test_reparse import advance_mtime, restart
 from test_signal_analysis import expect_version
 from test_startup_query import check_source, equal, get, named, require, service, snapshot
 
@@ -68,8 +68,6 @@ TOP_REDUCED = TOP.replace(G_LOOP, "for (genvar i = 0; i < 1; i++) begin : g")
 require(TOP_REDUCED != TOP, "the reduced fixture must shrink the g loop bound")
 
 GRAPH = "/api/modules/"
-FILE_REPARSE = "/api/reparse/file"
-FULL_REPARSE = "/api/reparse"
 NESTED_NAMES = {f"outer[{k}].inner[{n}].nested" for k in (0, 1) for n in (0, 1)}
 UNNAMED = re.compile(r"(genblk\d+)\[([01])\]\.w")
 SCHEMA_TABLES = {
@@ -457,17 +455,14 @@ def check_initial(port, db, top_source, leaf_source, plain_source):
     return unnamed
 
 
-def check_reparse(port, db, top_source, document):
-    # A full reparse republishes every elaborated object.  The layout document is
-    # keyed by module variant and carries no foreign key, so it is not part of
-    # the analysis and must come through both reparses unchanged.
-    post(port, FULL_REPARSE)
-    check_document(port, db, document, "full reparse")
+def check_same_disk(port, db, document):
+    """A restart over the unchanged disk reproduces the same graph."""
+    return check_document(port, db, document, "restart")
 
-    # Shrinking the loop bound retires only that iteration's objects.
-    advance_mtime(top_source, TOP_REDUCED)
-    post(port, FILE_REPARSE, file_body(top_source.name))
-    graph = check_document(port, db, document, "single-file reparse")
+
+def check_reduced(port, db, top_source, document):
+    """Shrinking the loop bound retires only that iteration's objects."""
+    graph = check_document(port, db, document, "restart")
     instances = named(graph["instances"], "top instances")
     nets = named(graph["nets"], "top nets")
     matched = unnamed_instances(set(instances))
@@ -518,8 +513,22 @@ def test_generate_hierarchy(executable):
 
             for name in ("g[2].u", "outer[2].inner[0].nested", f"{base}[2].w", "missing"):
                 expect_missing_instance(port, db, name)
-            reduced = check_reparse(port, db, top_source, TOP_DOCUMENT)
-            equal(set(reduced), set(unnamed), "unnamed generate names are stable")
+            # The only republish path is a restart over the same disk, which
+            # must reproduce the same graph and keep the document.
+            restart(executable, cwd, manifest, db,
+                    lambda live: equal(set(unnamed_instances(
+                        set(named(check_same_disk(live, db, TOP_DOCUMENT)["instances"],
+                                  "top instances")))),
+                                       set(unnamed),
+                                       "unnamed generate names are stable after a restart"))
+            # Shrinking the loop bound retires only that iteration's objects.
+            advance_mtime(top_source, TOP_REDUCED)
+            reduced = {}
+            restart(executable, cwd, manifest, db,
+                    lambda live: reduced.update(names=check_reduced(live, db, top_source,
+                                                                   TOP_DOCUMENT)))
+            equal(set(reduced["names"]), set(unnamed),
+                  "unnamed generate names are stable after the loop-bound change")
         check_schema(db)
         require(db.is_file(), "generate hierarchy queries did not create the database")
 

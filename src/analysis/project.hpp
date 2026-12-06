@@ -79,7 +79,6 @@ AnalysisResult analyze_project(const std::vector<SourceSnapshot>& sources,
                                const std::vector<SourceSnapshot>& headers,
                                const std::vector<std::filesystem::path>& include_dirs,
                                const std::vector<std::string>& defines,
-                               bool discover_headers,
-                               bool allow_missing_modules = false);
+                               bool discover_headers);
 
 }  // namespace live_schematic

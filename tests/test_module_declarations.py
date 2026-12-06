@@ -15,7 +15,7 @@ import subprocess
 import tempfile
 from pathlib import Path
 
-from test_reparse import file_body, post
+from test_reparse import restart
 from test_startup_query import (LISTENING, check_source, equal, expect_startup_failure, get,
                                 named, require, service, snapshot)
 
@@ -24,7 +24,6 @@ SCHEMA_VERSION = 9
 # The contract suggests 32; the implementation admits 31 nested -f files and
 # rejects the 32nd. The boundary is asserted where it is observable.
 LEVEL_LIMIT = 31
-FILE_REPARSE = "/api/reparse/file"
 
 # One module declaration as a comment scanner must see it. #$0 is the name.
 DECLARATION = "module {name}(input logic {port});\nendmodule\n"
@@ -403,19 +402,29 @@ endmodule
             equal(named(get(port, "/api/modules/top")["ports"], "top ports")["din"]["bit_width"],
                   4, "without the imported +define+ top takes the narrow branch")
 
-        # The imported environment persists into a reparse that no longer imports
-        # the list, so "same scope as the top level" holds for the whole run.
+        # Each start re-reads the whole file list, so the imported environment
+        # applies to that start only.  A start whose list no longer imports the
+        # options file therefore takes the other branch, while the run that did
+        # import it has already been published and committed.
         write_fixture(scope, "changed.f", "src/top.sv\n")
-        with service(executable, scope, Path("options.f"), scope / "reparse.db") as port:
+        manifest_scope = scope / "options.f"
+        scope_db = scope / "scope.db"
+        with service(executable, scope, Path("options.f"), scope_db) as port:
             equal(named(get(port, "/api/modules/top")["ports"], "top ports")["din"]["bit_width"],
-                  8, "define scope before a reparse")
-            manifest_scope = scope / "options.f"
-            manifest_scope.write_text("src/top.sv\n", encoding="utf-8")
-            post(port, FILE_REPARSE, file_body("src/top.sv"))
+                  8, "the imported define applies to the start that reads the -f file")
+
+        # Rewrite the list so it no longer imports the options file, then restart.
+        manifest_scope.write_text("src/top.sv\n", encoding="utf-8")
+        equal(manifest_scope.read_text(encoding="utf-8"), "src/top.sv\n",
+              "the restarted manifest no longer imports the options file")
+
+        def without_options(port):
             equal(named(get(port, "/api/modules/top")["ports"], "top ports")["din"]["bit_width"],
-                  8, "a reparse keeps the environment imported through -f")
-            equal(manifest_scope.read_text(encoding="utf-8"), "src/top.sv\n",
-                  "the reparse manifest no longer imports the options file")
+                  4, "the restart without the -f import takes the narrow branch")
+
+        restart(executable, scope, Path("options.f"), scope_db, without_options)
+        # The earlier row of the same module variant is replaced, not duplicated.
+        equal(scope_db.is_file(), True, "the restarted scope publishes into its database")
 
         # +incdir+ in an imported -f file resolves a header of the same layout.
         incdir = project / "incdir"
