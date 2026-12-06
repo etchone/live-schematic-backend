@@ -188,12 +188,13 @@ PRAGMA user_version = 4;
 
 // Logic blocks and their attribution are authored through REST only. The
 // module variant is the owning scope; members resolve by public object name.
+// Nesting lives only in logic_block_members: a block's parent is the single
+// kind='logic_block' row that names it, so there is no second copy to diverge.
 constexpr auto schema_v5 = R"sql(
 CREATE TABLE logic_blocks (
     id INTEGER PRIMARY KEY,
     module_id INTEGER NOT NULL REFERENCES modules(id) ON DELETE CASCADE,
     name TEXT NOT NULL,
-    parent_id INTEGER REFERENCES logic_blocks(id) ON DELETE SET NULL,
     layout_json TEXT,
     UNIQUE(module_id, name)
 );
@@ -203,7 +204,7 @@ CREATE TABLE logic_block_members (
     member_id INTEGER NOT NULL,
     PRIMARY KEY (logic_block_id, kind, member_id)
 );
-CREATE INDEX logic_blocks_parent ON logic_blocks(parent_id);
+CREATE UNIQUE INDEX logic_block_parent ON logic_block_members(member_id) WHERE kind = 'logic_block';
 CREATE INDEX logic_block_members_member ON logic_block_members(kind, member_id);
 PRAGMA user_version = 5;
 )sql";
@@ -323,9 +324,8 @@ CREATE UNIQUE INDEX net_layout_key ON net_layout(module, name);
     if (version >= 5) sql(db, R"sql(
 CREATE TEMP TABLE logic_block_saved AS
     SELECT m.name AS module, m.parameters AS parameters, b.name AS name,
-           p.name AS parent, b.layout_json AS layout_json
-    FROM logic_blocks b JOIN modules m ON m.id = b.module_id
-    LEFT JOIN logic_blocks p ON p.id = b.parent_id;
+           b.layout_json AS layout_json
+    FROM logic_blocks b JOIN modules m ON m.id = b.module_id;
 CREATE TEMP TABLE logic_member_saved AS
     SELECT m.name AS module, m.parameters AS parameters, b.name AS block, k.kind AS kind,
            CASE k.kind
@@ -336,7 +336,6 @@ CREATE TEMP TABLE logic_member_saved AS
     FROM logic_block_members k
     JOIN logic_blocks b ON b.id = k.logic_block_id
     JOIN modules m ON m.id = b.module_id;
-CREATE UNIQUE INDEX logic_block_saved_key ON logic_block_saved(module, parameters, name);
 )sql");
     sql(db, "DELETE FROM source_files");
     if (version < 4) sql(db, schema_v4);
@@ -412,22 +411,12 @@ VALUES(?1,?2,?3,?4,?5,?6,NULLIF(?7,''))
     }
     if (version >= 5) {
         // Rebind saved logic blocks onto the new variant rows by (module name,
-        // parameter mapping) and block name. Insert the tree flat first, then
-        // restore parent links, so arbitrary nesting depth needs no ordering.
+        // parameter mapping) and block name. Member rows are the only nesting
+        // record, so rebinding them by name restores the whole tree.
         sql(db, R"sql(
-INSERT INTO logic_blocks(module_id,name,parent_id,layout_json)
-SELECT m.id, s.name, NULL, s.layout_json
+INSERT INTO logic_blocks(module_id,name,layout_json)
+SELECT m.id, s.name, s.layout_json
 FROM logic_block_saved s JOIN modules m ON m.name = s.module AND m.parameters = s.parameters;
-CREATE TEMP TABLE logic_new AS
-    SELECT b.id AS id, b.module_id AS module_id, m.name AS module, m.parameters AS parameters,
-           b.name AS name, s.parent AS parent
-    FROM logic_blocks b JOIN modules m ON m.id = b.module_id
-    JOIN logic_block_saved s ON s.module = m.name AND s.parameters = m.parameters AND s.name = b.name;
-CREATE UNIQUE INDEX logic_new_key ON logic_new(module, parameters, name);
-UPDATE logic_blocks SET parent_id = (
-    SELECT p.id FROM logic_new p, logic_new c
-    WHERE c.id = logic_blocks.id AND p.module_id = c.module_id AND p.name = c.parent)
-WHERE id IN (SELECT id FROM logic_new WHERE parent IS NOT NULL);
 WITH resolved AS (
     SELECT b.id AS owner, s.kind AS kind,
            CASE s.kind
@@ -436,11 +425,12 @@ WITH resolved AS (
                ELSE (SELECT l.id FROM logic_blocks l WHERE l.module_id = b.module_id AND l.name = s.name)
            END AS member
     FROM logic_member_saved s
-    JOIN logic_new b ON b.module = s.module AND b.parameters = s.parameters AND b.name = s.block
+    JOIN modules m ON m.name = s.module AND m.parameters = s.parameters
+    JOIN logic_blocks b ON b.module_id = m.id AND b.name = s.block
 )
 INSERT OR IGNORE INTO logic_block_members(logic_block_id,kind,member_id)
 SELECT owner,kind,member FROM resolved WHERE member IS NOT NULL;
-DROP TABLE logic_block_saved; DROP TABLE logic_member_saved; DROP TABLE logic_new;
+DROP TABLE logic_block_saved; DROP TABLE logic_member_saved;
 )sql");
     }
     sql(db, "DROP TABLE instance_layout; DROP TABLE net_layout");
@@ -663,11 +653,33 @@ Storage::Id Storage::parent_id(Id module, const json& value) const {
     return id;
 }
 
+Storage::Id Storage::parent_of(Id block) const {
+    Statement query(db_.get(),
+                    "SELECT logic_block_id FROM logic_block_members "
+                    "WHERE kind = 'logic_block' AND member_id = ?1");
+    query.bind(block);
+    return query.next() ? query.number(0) : 0;
+}
+
+void Storage::set_parent(Id block, Id parent) {
+    Statement detach(db_.get(),
+                     "DELETE FROM logic_block_members WHERE kind = 'logic_block' AND member_id = ?1");
+    detach.insert(block);
+    if (!parent) return;
+    Statement attach(db_.get(),
+                     "INSERT INTO logic_block_members(logic_block_id,kind,member_id) "
+                     "VALUES(?1,'logic_block',?2)");
+    attach.insert(parent, block);
+}
+
 nlohmann::json Storage::logic_block_rows(Id module) const {
     json rows = json::array();
     {
         Statement query(db_.get(), R"sql(
-SELECT b.id,b.name,b.parent_id,b.layout_json FROM logic_blocks b
+SELECT b.id,b.name,(
+    SELECT k.logic_block_id FROM logic_block_members k
+    WHERE k.kind = 'logic_block' AND k.member_id = b.id
+),b.layout_json FROM logic_blocks b
 WHERE b.module_id = ?1 ORDER BY b.id
 )sql");
         query.bind(module);
@@ -736,15 +748,9 @@ nlohmann::json Storage::create_logic_block(const std::string& module,
     if (logic_block_by_name(module_id, name)) {
         throw RequestError(RequestError::Kind::conflict, "logic block already exists: " + name);
     }
-    if (parent) {
-        Statement query(db_.get(), "SELECT 1 FROM logic_blocks WHERE id = ?1 AND module_id = ?2");
-        query.bind(parent, module_id);
-        if (!query.next()) throw RequestError(RequestError::Kind::invalid, "parent logic block is outside the module");
-    }
-    Statement insert(db_.get(), R"sql(
-INSERT INTO logic_blocks(module_id,name,parent_id,layout_json) VALUES(?1,?2,NULLIF(?3,0),?4)
-)sql");
-    const auto id = insert.insert(module_id, name, parent, layout_text);
+    Statement insert(db_.get(), "INSERT INTO logic_blocks(module_id,name,layout_json) VALUES(?1,?2,?3)");
+    const auto id = insert.insert(module_id, name, layout_text);
+    set_parent(id, parent);
     write.commit();
     return {{"id", id}, {"name", name}};
 }
@@ -777,14 +783,10 @@ void Storage::update_logic_block(const std::string& module,
     if (body.contains("parent")) {
         const auto parent = parent_id(module_id, body["parent"]);
         if (parent == id) throw RequestError(RequestError::Kind::invalid, "a logic block cannot be its own parent");
-        for (auto walk = parent; walk;) {
+        for (auto walk = parent; walk; walk = parent_of(walk)) {
             if (walk == id) throw RequestError(RequestError::Kind::invalid, "logic block parent would form a cycle");
-            Statement query(db_.get(), "SELECT parent_id FROM logic_blocks WHERE id = ?1");
-            query.bind(walk);
-            walk = query.next() ? query.number(0) : 0;
         }
-        Statement update(db_.get(), "UPDATE logic_blocks SET parent_id = NULLIF(?3,0) WHERE id = ?1 AND module_id = ?2");
-        update.insert(id, module_id, parent);
+        set_parent(id, parent);
     }
     if (body.contains("layout")) {
         const auto& layout_value = body["layout"];
@@ -805,23 +807,21 @@ void Storage::delete_logic_block(const std::string& module,
     if (!module_id) throw RequestError(RequestError::Kind::not_found, "module variant not found: " + module);
     const auto id = logic_block_id(module_id, block);
     if (!id) throw RequestError(RequestError::Kind::not_found, "logic block not found: " + block);
-    Id parent = 0;
+    const auto parent = parent_of(id);
+    std::vector<Id> children;
     {
-        Statement query(db_.get(), "SELECT parent_id FROM logic_blocks WHERE id = ?1");
+        Statement query(db_.get(), "SELECT member_id FROM logic_block_members "
+                                   "WHERE logic_block_id = ?1 AND kind = 'logic_block'");
         query.bind(id);
-        if (query.next()) parent = query.number(0);
+        while (query.next()) children.push_back(query.number(0));
     }
-    {
-        // Children move up to the deleted block's parent; its own member rows
-        // cascade, and member rows that point at it are removed explicitly
-        // because member_id is a polymorphic reference.
-        Statement promote(db_.get(), "UPDATE logic_blocks SET parent_id = NULLIF(?2,0) WHERE parent_id = ?1");
-        promote.insert(id, parent);
-        Statement detach(db_.get(), "DELETE FROM logic_block_members WHERE kind = 'logic_block' AND member_id = ?1");
-        detach.insert(id);
-        Statement remove(db_.get(), "DELETE FROM logic_blocks WHERE id = ?1 AND module_id = ?2");
-        remove.insert(id, module_id);
-    }
+    // Children move up to the deleted block's parent. Its own member rows
+    // cascade, and the row naming it as a member is removed explicitly because
+    // member_id is a polymorphic reference.
+    for (const auto child : children) set_parent(child, parent);
+    set_parent(id, 0);
+    Statement remove(db_.get(), "DELETE FROM logic_blocks WHERE id = ?1 AND module_id = ?2");
+    remove.insert(id, module_id);
     write.commit();
 }
 
@@ -862,14 +862,11 @@ void Storage::set_logic_block_members(const std::string& module,
             // Ownership must stay acyclic: the edited block may not own itself
             // or any of its ancestors, so its own parent chain may not contain
             // the member. A descendant is a valid member.
-            for (auto walk = id; walk;) {
+            for (auto walk = id; walk; walk = parent_of(walk)) {
                 if (walk == member_key) {
                     throw RequestError(RequestError::Kind::invalid,
                                        "a logic block cannot own itself or an ancestor: " + name);
                 }
-                Statement query(db_.get(), "SELECT parent_id FROM logic_blocks WHERE id = ?1");
-                query.bind(walk);
-                walk = query.next() ? query.number(0) : 0;
             }
         } else {
             member_key = member_id(module_id, kind, name);
@@ -883,7 +880,12 @@ void Storage::set_logic_block_members(const std::string& module,
         Statement remove(db_.get(), "DELETE FROM logic_block_members WHERE logic_block_id = ?1");
         remove.insert(id);
         Statement insert(db_.get(), "INSERT INTO logic_block_members(logic_block_id,kind,member_id) VALUES(?1,?2,?3)");
-        for (const auto& [kind, member_key] : members) insert.insert(id, kind, member_key);
+        for (const auto& [kind, member_key] : members) {
+            // A child block's own membership row is its only parent link, so it
+            // decides the parent and replaces any previous one.
+            if (kind == "logic_block") set_parent(member_key, id);
+            else insert.insert(id, kind, member_key);
+        }
     }
     write.commit();
 }

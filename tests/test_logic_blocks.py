@@ -3,10 +3,13 @@
 
 A logic block and its membership are created, renamed, re-parented, and deleted
 only through the REST API; SQLite is the authority and reparse rebinds the
-blocks by ``(module name, parameter mapping)``.  Every assertion compares the
-complete list, identifiers, parent links, member multisets, HTTP status codes,
-and SQLite snapshots, so a partial implementation, a lost layout, an orphaned
-member, or an accidental RTL write fails the test.
+blocks by ``(module name, parameter mapping)``.  Nesting is stored exactly once,
+as ``logic_block_members`` rows with ``kind='logic_block'``; the REST response
+derives ``parent_id`` from those rows and never reads a column for it.  Every
+assertion compares the complete list, identifiers, parent links, member
+multisets, HTTP status codes, and SQLite snapshots, so a partial implementation,
+a lost layout, an orphaned member, a second source of nesting truth, or an
+accidental RTL write fails the test.
 """
 from __future__ import annotations
 
@@ -182,6 +185,39 @@ def stored_members(db, module):
     return result
 
 
+PARENT_NAMES = """
+SELECT c.name, p.name
+FROM logic_block_members m
+JOIN logic_blocks c ON c.id = m.member_id
+JOIN logic_blocks p ON p.id = m.logic_block_id
+WHERE m.kind = 'logic_block' AND c.module_id = ?
+"""
+
+
+def stored_parents(db, module):
+    """Return {child name: parent name} from the only nesting authority."""
+    return dict(query(db, PARENT_NAMES, (module,)))
+
+
+def stored_parent(db, child_id):
+    rows = query(db, """
+        SELECT p.name FROM logic_block_members m
+        JOIN logic_blocks p ON p.id = m.logic_block_id
+        WHERE m.kind = 'logic_block' AND m.member_id = ?
+    """, (child_id,))
+    require(len(rows) <= 1,
+            f"block {child_id} must have at most one stored parent, got {rows!r}")
+    return rows[0][0] if rows else None
+
+
+def dangling_logic_refs(db, block_id):
+    """Count member rows that still name the block on either side."""
+    return query(db, """
+        SELECT COUNT(*) FROM logic_block_members
+        WHERE (kind = 'logic_block' AND member_id = ?1) OR logic_block_id = ?1
+    """, (block_id,))[0][0]
+
+
 def orphan_counts(db):
     return {
         "member_rows": query(db, """
@@ -282,23 +318,68 @@ def check_create(port, db):
           "top block parent links")
     equal([row["layout"] for row in rows], [None, None, {"x": 3, "y": 4}],
           "top block layouts")
-    equal([row["members"] for row in rows], [[], [], []], "top block members")
+    # Nesting lives only in the member table: POST parent must publish the child
+    # in the parent's members immediately, not just derive parent_id.
+    equal([row["members"] for row in rows],
+          [[{"kind": "logic_block", "name": "alu"}], [], []], "top block members")
     equal(member_counter(rows[2]), Counter(), "a newly created block starts with no members")
     equal(get(port, GRAPH + "top")["logic_blocks"], rows, "module graph logic_blocks")
 
     module = default_module_id(db, "top")
-    stored = query(db, "SELECT id,module_id,name,parent_id,layout_json FROM logic_blocks "
+    stored = query(db, "SELECT id,module_id,name,layout_json FROM logic_blocks "
                        "WHERE module_id = ? ORDER BY id", (module,))
-    equal([(row[0], row[1], row[2], row[3]) for row in stored],
-          [(datapath["id"], module, "datapath", None),
-           (control["id"], module, "control", None),
-           (alu["id"], module, "alu", datapath["id"])], "stored top logic blocks")
-    equal([None if row[4] is None else json.loads(row[4]) for row in stored],
+    equal([(row[0], row[1], row[2]) for row in stored],
+          [(datapath["id"], module, "datapath"),
+           (control["id"], module, "control"),
+           (alu["id"], module, "alu")], "stored top logic blocks")
+    equal([None if row[3] is None else json.loads(row[3]) for row in stored],
           [None, None, {"x": 3, "y": 4}], "stored top block layouts")
+    equal(stored_parents(db, module), {"alu": "datapath"},
+          "the member table is the only stored nesting authority")
     equal(query(db, "SELECT COUNT(*) FROM logic_blocks WHERE name = 'datapath'"), [(2,)],
           "the same name is allowed in two modules")
     equal(block_map(port, "leaf")["datapath"]["layout"], None,
           "the second module's block has its own layout")
+
+    # PATCH parent null must clear the derived parent_id *and* delete the member
+    # row.  The link is seeded through PUT first so this probe does not depend on
+    # the POST behaviour above: an implementation that keeps a second nesting
+    # store still lists the detached child here.
+    put_members(port, "top", datapath["id"], [{"kind": "logic_block", "name": "alu"}])
+    equal(member_counter(block_map(port, "top")["datapath"]),
+          Counter({("logic_block", "alu"): 1}), "seeded parent lists the child")
+    request(port, "PATCH", block_url("top", alu["id"]), {"parent": None},
+            expected_status=200)
+    detached = block_map(port, "top")
+    require(detached["alu"]["parent_id"] is None,
+            f"null parent must clear the derived parent, got {detached['alu']['parent_id']!r}")
+    equal(member_counter(detached["datapath"]), Counter(),
+          "null parent must remove the child from the old parent's members")
+    equal(stored_parents(db, module), {}, "detached child has no stored parent row")
+
+    # Moving the child to another parent must add and remove members symmetrically.
+    put_members(port, "top", datapath["id"], [{"kind": "logic_block", "name": "alu"}])
+    request(port, "PATCH", block_url("top", alu["id"]), {"parent": control["id"]},
+            expected_status=200)
+    moved = block_map(port, "top")
+    equal(moved["alu"]["parent_id"], control["id"], "moved child derived parent")
+    equal(member_counter(moved["datapath"]), Counter(),
+          "old parent must lose the moved child")
+    equal(member_counter(moved["control"]),
+          Counter({("logic_block", "alu"): 1}), "new parent must gain the moved child")
+    equal(stored_parents(db, module), {"alu": "control"},
+          "the stored parent row follows the move")
+
+    # Restore the initial shape for the membership tests that follow.
+    request(port, "PATCH", block_url("top", alu["id"]), {"parent": datapath["id"]},
+            expected_status=200)
+    restored = block_map(port, "top")
+    equal(restored["alu"]["parent_id"], datapath["id"], "restored child derived parent")
+    equal(member_counter(restored["datapath"]),
+          Counter({("logic_block", "alu"): 1}), "restored parent regains the child")
+    equal(member_counter(restored["control"]), Counter(),
+          "restored parent's previous owner loses the child")
+    equal(stored_parents(db, module), {"alu": "datapath"}, "restored stored parent row")
     return datapath, control, alu, leaf_datapath
 
 
@@ -313,7 +394,18 @@ def check_members(port, db, datapath, control, alu):
                  {"kind": "block", "name": assign}])
     put_members(port, "top", alu["id"], [{"kind": "instance", "name": "g[1].u"}])
     put_members(port, "top", control["id"], [{"kind": "instance", "name": "u_wide"}])
-    # Replacing the member list keeps previously added members only when resent.
+    # A PUT replaces the list, so dropping the child entry detaches the child:
+    # the previous parent must not keep listing it.
+    before_adopt = block_map(port, "top")
+    require(before_adopt["alu"]["parent_id"] is None,
+            "a child removed from the parent's members must become top-level "
+            f"(got {before_adopt['alu']['parent_id']!r})")
+    equal(member_counter(before_adopt["datapath"]),
+          Counter({("instance", "g[0].u"): 1, ("block", assign): 1}),
+          "datapath members without the child")
+    equal(stored_parent(db, alu["id"]), None,
+          "dropping the logic_block member removes the stored parent row")
+    # Re-adding the logic_block entry is what re-creates the parent/child relation.
     put_members(port, "top", datapath["id"],
                 [{"kind": "instance", "name": "g[0].u"},
                  {"kind": "block", "name": assign},
@@ -334,7 +426,11 @@ def check_members(port, db, datapath, control, alu):
                 require(member in instances, f"{name} member {member!r} is a published instance")
             elif kind == "block":
                 require(member in blocks, f"{name} member {member!r} is a published block")
+    equal(blocks_now["alu"]["parent_id"], datapath["id"],
+          "the logic_block member entry defines the child's parent")
     equal(stored_members(db, "top"), expected, "stored member attribution")
+    equal(stored_parents(db, default_module_id(db, "top")), {"alu": "datapath"},
+          "stored nesting matches the member list")
     equal(orphan_counts(db), ZERO_ORPHANS, "member attribution has no orphans")
     return {"assign": assign, "instances": instances}
 
@@ -387,6 +483,11 @@ def check_errors(port, db, datapath, control, alu, leaf_datapath, names):
          {"members": [{"kind": "logic_block", "name": "alu"}]}, 400, "self member")
     fail("PUT", members_url("top", alu["id"]),
          {"members": [{"kind": "logic_block", "name": "datapath"}]}, 400, "ancestor member")
+    # Member names resolve inside the edited block's own module variant; a name
+    # that only exists elsewhere (or nowhere) is an unknown member, not a link.
+    fail("PUT", members_url("top", alu["id"]),
+         {"members": [{"kind": "logic_block", "name": "no_such_block"}]}, 400,
+         "unknown logic block member")
     fail("PUT", members_url("top", alu["id"]),
          {"members": [{"kind": "block", "name": leaf_assign}]}, 400,
          "functional block from another module")
@@ -420,19 +521,26 @@ def check_patch(port, db, datapath, control, alu, assign):
     equal(query(db, "SELECT name FROM logic_blocks WHERE id = ?", (control["id"],)),
           [("control_renamed",)], "stored name after rename")
 
-    # A child block can move under a sibling and back to the top level.
+    # A child block can move under a sibling and back to the top level; the
+    # member table is what carries the relation in both directions.
     request(port, "PATCH", block_url("top", control["id"]),
             {"parent": datapath["id"]}, expected_status=200)
     blocks = block_map(port, "top")
     equal(blocks["control_renamed"]["parent_id"], datapath["id"], "moved block parent")
-    equal(query(db, "SELECT parent_id FROM logic_blocks WHERE id = ?", (control["id"],)),
-          [(datapath["id"],)], "stored parent after the move")
+    equal(member_counter(blocks["datapath"]),
+          Counter({("instance", "g[0].u"): 1, ("block", assign): 1,
+                   ("logic_block", "alu"): 1, ("logic_block", "control_renamed"): 1}),
+          "new parent lists the moved child")
+    equal(stored_parent(db, control["id"]), "datapath", "stored parent after the move")
     request(port, "PATCH", block_url("top", control["id"]),
             {"parent": None}, expected_status=200)
     blocks = block_map(port, "top")
     require(blocks["control_renamed"]["parent_id"] is None, "null parent must clear the link")
-    equal(query(db, "SELECT parent_id FROM logic_blocks WHERE id = ?", (control["id"],)),
-          [(None,)], "stored null parent")
+    equal(member_counter(blocks["datapath"]),
+          Counter({("instance", "g[0].u"): 1, ("block", assign): 1,
+                   ("logic_block", "alu"): 1}),
+          "null parent must drop the child from the previous parent's members")
+    require(stored_parent(db, control["id"]) is None, "stored parent must be cleared")
 
     # Renaming a nested block updates the external member name of its owner.
     request(port, "PATCH", block_url("top", alu["id"]), {"name": "alu2"}, expected_status=200)
@@ -467,15 +575,30 @@ def check_delete(port, db, datapath):
     status, child = request(port, "POST", logic_url("top"),
                             {"name": "temp_child", "parent": parent["id"]},
                             expected_status=201)
+    # The POST parent above already records the child; the PUT keeps instances
+    # and re-states the child, which must not duplicate the relation.
     put_members(port, "top", parent["id"],
                 [{"kind": "instance", "name": "u_narrow"},
                  {"kind": "logic_block", "name": "temp_child"}])
     put_members(port, "top", child["id"], [{"kind": "instance", "name": "u_wide"}])
+    require(member_counter(block_map(port, "top")["temp_parent"])
+            == Counter({("instance", "u_narrow"): 1, ("logic_block", "temp_child"): 1}),
+            "temp_parent must list its child exactly once")
     status, keeper = request(port, "POST", logic_url("top"), {"name": "keeper"},
                              expected_status=201)
     status, doomed = request(port, "POST", logic_url("top"),
                              {"name": "doomed", "parent": parent["id"]}, expected_status=201)
     put_members(port, "top", keeper["id"], [{"kind": "logic_block", "name": "doomed"}])
+    # The PUT moved doomed under keeper: a logic_block member entry is the
+    # parent/child relation, and only one parent row may exist.
+    moved = block_map(port, "top")
+    equal(moved["doomed"]["parent_id"], keeper["id"],
+          "a PUT logic_block member re-parents the child to the new owner")
+    equal(member_counter(moved["temp_parent"]),
+          Counter({("instance", "u_narrow"): 1, ("logic_block", "temp_child"): 1}),
+          "the previous parent keeps only its remaining members")
+    equal(stored_parent(db, doomed["id"]), "keeper",
+          "the stored parent row follows the PUT re-parent")
 
     # Deleting a parent promotes its children and drops the parent's members.
     status, data = request(port, "DELETE", block_url("top", parent["id"]), None,
@@ -486,10 +609,19 @@ def check_delete(port, db, datapath):
     require("temp_child" in rows, "child block must survive its parent")
     require(rows["temp_child"]["parent_id"] is None,
             f"child must move to the top level, got {rows['temp_child']['parent_id']!r}")
+    require(rows["doomed"]["parent_id"] == keeper["id"],
+            "a block re-parented by PUT must keep its new parent through the "
+            f"deletion, got {rows['doomed']['parent_id']!r}")
     equal(member_counter(rows["temp_child"]), Counter({("instance", "u_wide"): 1}),
           "child members survive the parent deletion")
-    equal(query(db, "SELECT COUNT(*) FROM logic_block_members WHERE logic_block_id = ?",
-                (parent["id"],)), [(0,)], "deleted block keeps no member rows")
+    # keeper owns doomed as a member; that relation is independent of the
+    # deleted parent and must survive it.
+    equal(member_counter(rows["keeper"]), Counter({("logic_block", "doomed"): 1}),
+          "the new parent keeps the child through the parent deletion")
+    equal(stored_parent(db, doomed["id"]), "keeper",
+          "the stored parent survives the unrelated parent deletion")
+    equal(dangling_logic_refs(db, parent["id"]), 0,
+          "the deleted block keeps no member rows on either side")
     equal(orphan_counts(db), ZERO_ORPHANS, "parent deletion leaves no orphans")
 
     # A nested child is promoted to the deleted block's parent, not always to top.
@@ -498,7 +630,16 @@ def check_delete(port, db, datapath):
                              expected_status=201)
     status, nested = request(port, "POST", logic_url("top"),
                              {"name": "nested", "parent": middle["id"]}, expected_status=201)
-    put_members(port, "top", middle["id"], [{"kind": "instance", "name": "u_narrow"}])
+    # Keep the child in the member list so the deletion, not the PUT, promotes it.
+    put_members(port, "top", middle["id"],
+                [{"kind": "instance", "name": "u_narrow"},
+                 {"kind": "logic_block", "name": "nested"}])
+    # Every nesting row in the module, including the ones made earlier: alu2
+    # (renamed from alu in check_patch) and doomed (re-parented by the PUT).
+    equal(stored_parents(db, default_module_id(db, "top")),
+          {"alu2": "datapath", "doomed": "keeper",
+           "middle": "datapath", "nested": "middle"},
+          "stored nesting before the nested deletion")
     status, data = request(port, "DELETE", block_url("top", middle["id"]), None,
                            expected_status=200)
     equal(data, {"status": "ok"}, "nested parent deletion response")
@@ -506,9 +647,16 @@ def check_delete(port, db, datapath):
     require("middle" not in rows, "deleted nested parent must disappear")
     equal(rows["nested"]["parent_id"], datapath["id"],
           "grandchild is promoted to the deleted block's parent")
-    equal(query(db, "SELECT parent_id FROM logic_blocks WHERE id = ?", (nested["id"],)),
-          [(datapath["id"],)], "stored promoted parent")
+    equal(stored_parent(db, nested["id"]), "datapath", "stored promoted parent")
+    _, _, top_blocks = graph_names(port, "top")
+    equal(member_counter(rows["datapath"]),
+          Counter({("instance", "g[0].u"): 1,
+                   ("block", sole_block(top_blocks, "assign", "top")): 1,
+                   ("logic_block", "alu2"): 1, ("logic_block", "nested"): 1}),
+          "the deleted block's parent lists the promoted grandchild")
     equal(member_counter(rows["nested"]), Counter(), "promotion keeps no members")
+    equal(dangling_logic_refs(db, middle["id"]), 0,
+          "the deleted nested parent keeps no member rows")
     equal(orphan_counts(db), ZERO_ORPHANS, "nested deletion leaves no orphans")
     status, data = request(port, "DELETE", block_url("top", nested["id"]), None,
                            expected_status=200)
@@ -547,14 +695,58 @@ def check_schema(db):
             "SELECT name FROM sqlite_master WHERE type = 'table'")}
         require({"logic_blocks", "logic_block_members"} <= tables,
                 f"logic-block tables are missing: {sorted(tables)!r}")
+        # Nesting is stored only in logic_block_members; the block row carries no
+        # parent column at all.
         columns = {row[1]: row for row in conn.execute("PRAGMA table_info(logic_blocks)")}
-        missing = {"id", "module_id", "name", "parent_id", "layout_json"} - set(columns)
-        require(not missing, f"logic_blocks is missing columns {sorted(missing)}")
-        equal(columns["parent_id"][3], 0, "logic_blocks.parent_id allows NULL")
+        equal(set(columns), {"id", "module_id", "name", "layout_json"},
+              "logic_blocks columns")
+        require("parent_id" not in columns,
+                f"logic_blocks must not store nesting in a column:{sorted(columns)!r}")
         equal(columns["layout_json"][3], 0, "logic_blocks.layout_json allows NULL")
         members = {row[1]: row for row in conn.execute("PRAGMA table_info(logic_block_members)")}
         missing = {"logic_block_id", "kind", "member_id"} - set(members)
         require(not missing, f"logic_block_members is missing columns {sorted(missing)}")
+        # The partial unique index enforces at most one parent per logic block.
+        by_name = {row[1]: row for row in conn.execute("PRAGMA index_list(logic_block_members)")}
+        require("logic_block_parent" in by_name,
+                "logic_block_members lacks the logic_block_parent index: "
+                f"{sorted(by_name)!r}")
+        index = by_name["logic_block_parent"]
+        equal(tuple(row[2] for row in
+                    conn.execute(f"PRAGMA index_info({index[1]})")), ("member_id",),
+              "logic_block_parent index columns")
+        require(index[2], "logic_block_parent must be a UNIQUE index")
+        require(index[4], "logic_block_parent must be a partial index (WHERE kind)")
+        # The index, not application code, must reject a second parent.  Pick a
+        # child that currently has no parent row; the probe transaction is
+        # always rolled back.
+        free = [row[0] for row in conn.execute("""
+            SELECT id FROM logic_blocks b WHERE NOT EXISTS (
+                SELECT 1 FROM logic_block_members m
+                WHERE m.kind = 'logic_block' AND m.member_id = b.id)
+            ORDER BY id
+        """)]
+        owners = [row[0] for row in conn.execute("SELECT id FROM logic_blocks ORDER BY id")]
+        require(len(free) >= 1 and len(owners) >= 3,
+                "the single-parent probe needs a top-level block and two owners")
+        child_id = free[0]
+        owners = [owner for owner in owners if owner != child_id][:2]
+        equal(len(owners), 2, "the single-parent probe needs two distinct owners")
+        with closing(sqlite3.connect(db)) as writable:
+            writable.execute("BEGIN IMMEDIATE")
+            try:
+                insert = ("INSERT INTO logic_block_members(logic_block_id,kind,member_id) "
+                          "VALUES(?, 'logic_block', ?)")
+                writable.execute(insert, (owners[0], child_id))
+                duplicate_rejected = False
+                try:
+                    writable.execute(insert, (owners[1], child_id))
+                except sqlite3.IntegrityError:
+                    duplicate_rejected = True
+                require(duplicate_rejected,
+                        "a logic block may have at most one parent row")
+            finally:
+                writable.rollback()
         # UNIQUE(module_id, name) is part of the shared data model.
         unique = set()
         for index in conn.execute("PRAGMA index_list(logic_blocks)"):
@@ -656,7 +848,7 @@ def test_variants(executable):
         require(db.is_file(), "variant logic-block calls did not create the database")
 
 
-def block_state(port, module):
+def block_state(port, module, db=None):
     """Return name-keyed state so reparse may recreate rows and ids."""
     rows = block_list(port, module)
     by_id = {row["id"]: row["name"] for row in rows}
@@ -672,6 +864,24 @@ def block_state(port, module):
             "layout": row["layout"],
             "members": sorted((member["kind"], member["name"]) for member in row["members"]),
         }
+        # The derived parent must agree with the only stored nesting source.
+        if db is not None:
+            equal(stored_parent(db, row["id"]), parent,
+                  f"{row['name']} member-table parent matches the response")
+    if db is not None:
+        # Every logic_block member row is the parent-side half of one child link.
+        module_id = default_module_id(db, module)
+        observed = {}
+        for owner, child_id in query(db, """
+            SELECT b.name, m.member_id FROM logic_block_members m
+            JOIN logic_blocks b ON b.id = m.logic_block_id
+            WHERE m.kind = 'logic_block' AND b.module_id = ?
+        """, (module_id,)):
+            require(child_id in by_id, f"{owner} names an unpublished logic block member")
+            observed.setdefault(by_id[child_id], []).append(owner)
+        derived = {name: [row["parent"]] for name, row in state.items()
+                   if row["parent"] is not None}
+        equal(observed, derived, "member rows and derived parents agree")
     return state
 
 
@@ -685,10 +895,13 @@ def check_reparse_setup(port):
                               expected_status=201)
     status, alu = request(port, "POST", logic_url("top"),
                           {"name": "alu", "parent": datapath["id"]}, expected_status=201)
+    # The parent's member list must retain the logic_block entry, otherwise the
+    # replacement would detach the child.
     put_members(port, "top", datapath["id"],
                 [{"kind": "instance", "name": "g[0].u"},
                  {"kind": "instance", "name": "g[1].u"},
-                 {"kind": "block", "name": assign}])
+                 {"kind": "block", "name": assign},
+                 {"kind": "logic_block", "name": "alu"}])
     put_members(port, "top", control["id"], [{"kind": "instance", "name": "u_wide"}])
     put_members(port, "top", alu["id"], [{"kind": "instance", "name": "u_narrow"}])
     return {"assign": assign, "instances": instances}
@@ -702,34 +915,37 @@ def test_reparse(executable):
         untouched = source_state([leaf, manifest])
         with service(executable, cwd, manifest, db) as port:
             names = check_reparse_setup(port)
-            before = block_state(port, "top")
+            before = block_state(port, "top", db)
             equal(before["datapath"]["members"],
                   sorted([("instance", "g[0].u"), ("instance", "g[1].u"),
-                          ("block", names["assign"])]), "initial datapath members")
+                          ("block", names["assign"]), ("logic_block", "alu")]),
+                  "initial datapath members")
             equal(before["alu"], {"parent": "datapath", "layout": None,
                                   "members": [("instance", "u_narrow")]}, "initial alu state")
 
             # A full reparse republishes every module and rebinds the blocks.
             post(port, FULL_REPARSE)
-            equal(block_state(port, "top"), before, "full reparse preserves logic blocks")
+            equal(block_state(port, "top", db), before, "full reparse preserves logic blocks")
 
             # A single-file reparse that only shifts source ranges keeps them too.
             advance_mtime(top, TOP_SHIFTED)
             post(port, FILE_REPARSE, file_body(top.name))
-            equal(block_state(port, "top"), before, "single-file reparse preserves logic blocks")
+            equal(block_state(port, "top", db), before,
+                  "single-file reparse preserves logic blocks")
 
             # Removing an attributed generate instance drops only that membership.
             advance_mtime(top, TOP_REDUCED)
             post(port, FILE_REPARSE, file_body(top.name))
             _, instances, _ = graph_names(port, "top")
             require("g[1].u" not in instances, "the shrunk loop must retire g[1].u")
-            after = block_state(port, "top")
+            after = block_state(port, "top", db)
             equal(set(after), {"datapath", "control", "alu"},
                   "logic blocks survive the retired instance")
             equal(after["datapath"],
                   {"parent": None, "layout": {"x": 11, "y": 22},
                    "members": sorted([("instance", "g[0].u"),
-                                      ("block", names["assign"])])},
+                                      ("block", names["assign"]),
+                                      ("logic_block", "alu")])},
                   "retired generate member is removed from the attribution")
             equal(after["control"], {"parent": None, "layout": None,
                                      "members": [("instance", "u_wide")]},
@@ -746,12 +962,12 @@ def test_reparse(executable):
             baseline = snapshot(db)
             post(port, FILE_REPARSE, file_body(top.name), expected_status=422)
             equal(snapshot(db), baseline, "failed reparse preserves the database snapshot")
-            equal(block_state(port, "top"), after, "failed reparse preserves logic blocks")
+            equal(block_state(port, "top", db), after, "failed reparse preserves logic blocks")
 
             # A failed write inside the publish transaction also rolls back.
             advance_mtime(top, TOP_REDUCED)
             post(port, FILE_REPARSE, file_body(top.name))
-            equal(block_state(port, "top"), after, "recovered reparse preserves logic blocks")
+            equal(block_state(port, "top", db), after, "recovered reparse preserves logic blocks")
             with closing(sqlite3.connect(db)) as conn, conn:
                 conn.execute("""
                     CREATE TRIGGER fail_logic_publish BEFORE INSERT ON nets
@@ -763,12 +979,12 @@ def test_reparse(executable):
                 baseline = snapshot(db)
                 post(port, FULL_REPARSE, expected_status=500)
                 equal(snapshot(db), baseline, "failed publish preserves the database snapshot")
-                equal(block_state(port, "top"), after, "failed publish preserves logic blocks")
+                equal(block_state(port, "top", db), after, "failed publish preserves logic blocks")
             finally:
                 with closing(sqlite3.connect(db)) as conn, conn:
                     conn.execute("DROP TRIGGER fail_logic_publish")
             post(port, FULL_REPARSE)
-            equal(block_state(port, "top"), after, "recovery after the failed publish")
+            equal(block_state(port, "top", db), after, "recovery after the failed publish")
             equal(source_state([leaf, manifest]), untouched,
                   "reparse never writes the untouched sources")
             equal(top.read_text(encoding="utf-8"), TOP_REDUCED,

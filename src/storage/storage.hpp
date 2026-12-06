@@ -61,6 +61,9 @@ private:
     Id logic_block_by_name(Id module, const std::string& name) const;
     Id member_id(Id module, const std::string& kind, const std::string& name) const;
     Id parent_id(Id module, const nlohmann::json& value) const;
+    // The member row naming this block is its only parent link.
+    Id parent_of(Id block) const;
+    void set_parent(Id block, Id parent);
     nlohmann::json logic_block_rows(Id module) const;
 
     std::unique_ptr<sqlite3, decltype(&sqlite3_close)> db_{nullptr, sqlite3_close};

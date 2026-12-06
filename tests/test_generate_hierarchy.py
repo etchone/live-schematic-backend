@@ -90,6 +90,7 @@ SCHEMA_COLUMNS = {
     "functional_blocks": {"id", "module_id", "name", "kind", "file_id", "start_line", "end_line",
                           "domain_id"},
     "clock_domains": {"id", "module_id", "clock", "edge", "reset", "reset_edge"},
+    "logic_blocks": {"id", "module_id", "name", "layout_json"},
 }
 
 
