@@ -1,6 +1,7 @@
 #pragma once
 
 #include "analysis/project.hpp"
+#include "project/filelist.hpp"
 #include "storage/storage.hpp"
 
 #include <filesystem>
@@ -31,10 +32,12 @@ public:
     void reparse_file(const std::filesystem::path& file);
 
 private:
-    void publish(std::vector<SourceSnapshot> snapshots);
+    void publish(std::vector<Module> modules, const std::vector<SourceSnapshot>& headers);
 
     const std::filesystem::path filelist_;
-    std::vector<SourceSnapshot> snapshots_;
+    Filelist filelist_options_;
+    std::vector<SourceSnapshot> sources_;
+    std::vector<SourceSnapshot> headers_;
     std::unique_ptr<Storage> storage_;
     mutable std::mutex mutex_;
 };

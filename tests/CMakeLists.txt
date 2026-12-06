@@ -43,4 +43,9 @@ if(TARGET live-schematic-backend)
                     --coral-root ${CORALNPU_ROOT})
         set_tests_properties(backend_coralnpu_graph PROPERTIES TIMEOUT 120)
     endif()
+    add_test(
+        NAME backend_preprocess
+        COMMAND ${Python3_EXECUTABLE} ${CMAKE_CURRENT_SOURCE_DIR}/test_preprocess.py
+                --executable $<TARGET_FILE:live-schematic-backend>)
+    set_tests_properties(backend_preprocess PROPERTIES TIMEOUT 120)
 endif()

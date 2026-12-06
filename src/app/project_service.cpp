@@ -10,18 +10,25 @@ namespace fs = std::filesystem;
 
 namespace {
 
-std::vector<SourceSnapshot> load_snapshots(const fs::path& filelist) {
-    const auto sources = load_filelist(filelist);
-    std::vector<SourceSnapshot> snapshots;
-    snapshots.reserve(sources.size());
-    for (const auto& source : sources) snapshots.push_back(read_source_snapshot(source));
-    return snapshots;
+struct LoadedProject {
+    Filelist filelist;
+    std::vector<SourceSnapshot> sources;
+};
+
+LoadedProject load_project(const fs::path& filelist) {
+    auto options = load_project_filelist(filelist);
+    std::vector<SourceSnapshot> sources;
+    sources.reserve(options.sources.size());
+    for (const auto& source : options.sources) sources.push_back(read_source_snapshot(source));
+    return {std::move(options), std::move(sources)};
 }
 
 template<class Operation>
 auto read_input(Operation operation) {
     try {
         return operation();
+    } catch (const ReparseError&) {
+        throw;
     } catch (const std::runtime_error& error) {
         throw ReparseError(ReparseError::Kind::invalid_source, error.what());
     }
@@ -29,38 +36,81 @@ auto read_input(Operation operation) {
 
 }  // namespace
 
-ProjectService::ProjectService(fs::path filelist, fs::path database)
-    : filelist_(std::move(filelist)), snapshots_(load_snapshots(filelist_)) {
-    const auto modules = analyze(snapshots_, true);
+ProjectService::ProjectService(fs::path filelist, fs::path database) : filelist_(std::move(filelist)) {
+    auto project = load_project(filelist_);
+    filelist_options_ = std::move(project.filelist);
+    sources_ = std::move(project.sources);
+    auto analysis = analyze_project(sources_, {}, filelist_options_.include_dirs,
+                                    filelist_options_.defines, true, true);
+    headers_ = std::move(analysis.headers);
     storage_ = std::make_unique<Storage>(database);
-    storage_->publish(snapshots_, modules);
+    publish(std::move(analysis.modules), headers_);
 }
 
-void ProjectService::publish(std::vector<SourceSnapshot> snapshots) {
-    const auto modules = read_input([&] { return analyze(snapshots, true); });
-    storage_->publish(snapshots, modules);
-    snapshots_.swap(snapshots);
+void ProjectService::publish(std::vector<Module> modules, const std::vector<SourceSnapshot>& headers) {
+    std::vector<SourceSnapshot> published = sources_;
+    published.insert(published.end(), headers.begin(), headers.end());
+    storage_->publish(published, modules);
 }
 
 void ProjectService::reparse() {
     std::lock_guard lock(mutex_);
-    publish(read_input([&] { return load_snapshots(filelist_); }));
+    auto project = read_input([&] { return load_project(filelist_); });
+    auto analysis = read_input([&] {
+        return analyze_project(project.sources, {}, project.filelist.include_dirs,
+                               project.filelist.defines, true, true);
+    });
+    filelist_options_ = std::move(project.filelist);
+    sources_ = std::move(project.sources);
+    headers_ = std::move(analysis.headers);
+    publish(std::move(analysis.modules), headers_);
 }
 
 void ProjectService::reparse_file(const fs::path& file) {
     std::lock_guard lock(mutex_);
     const auto resolved = read_input([&] { return fs::weakly_canonical(fs::absolute(file)); });
-    const auto member = [&](const SourceSnapshot& snapshot) { return snapshot.file == resolved; };
-    if (std::none_of(snapshots_.begin(), snapshots_.end(), member)) {
-        throw ReparseError(ReparseError::Kind::not_found, "source file is not in the current v list: " + resolved.string());
+    const auto in_sources = std::ranges::any_of(sources_, [&](const SourceSnapshot& item) {
+        return item.file == resolved;
+    });
+    const auto in_headers = std::ranges::any_of(headers_, [&](const SourceSnapshot& item) {
+        return item.file == resolved;
+    });
+    if (!in_sources && !in_headers) {
+        throw ReparseError(ReparseError::Kind::not_found,
+                           "file is not in the current project: " + resolved.string());
     }
-
-    const auto replacement = read_input([&] { return read_source_snapshot(resolved); });
-    auto snapshots = snapshots_;
-    for (auto& snapshot : snapshots) {
-        if (member(snapshot)) snapshot = replacement;
+    // Registered headers are analysis inputs of the selected file. They are
+    // refreshed from disk so a partial reparse matches a clean startup of the
+    // same disk. Newly reachable dependencies are admitted by the analysis.
+    std::vector<SourceSnapshot> sources;
+    sources.reserve(sources_.size());
+    for (const auto& source : sources_) {
+        sources.push_back(source.file == resolved
+                              ? read_input([&] { return read_source_snapshot(resolved); })
+                              : source);
     }
-    publish(std::move(snapshots));
+    std::vector<SourceSnapshot> headers;
+    headers.reserve(headers_.size());
+    for (const auto& header : headers_) {
+        headers.push_back(header.file == resolved ? read_input([&] { return read_source_snapshot(resolved); })
+                                                   : read_input([&] { return read_source_snapshot(header.file); }));
+    }
+    // Header discovery is enabled as for a clean startup: newly reachable
+    // headers are admitted and published with the result, so a partial
+    // reparse is equivalent to restarting on the same disk contents.
+    const auto analysis = read_input([&] {
+        return analyze_project(sources, headers, filelist_options_.include_dirs,
+                               filelist_options_.defines, true, true);
+    });
+    // Swap the published snapshots only after the storage transaction commits,
+    // so a publish failure keeps the previous graph and snapshots intact.
+    // Publish exactly the snapshots that produced the result: the refreshed
+    // sources plus every header the analysis discovered (registered or new).
+    std::vector<SourceSnapshot> published = sources;
+    published.insert(published.end(), analysis.headers.begin(), analysis.headers.end());
+    storage_->publish(published, analysis.modules);
+    sources_ = std::move(sources);
+    headers_ = analysis.headers;
 }
 
 nlohmann::json ProjectService::module(const std::string& name) {

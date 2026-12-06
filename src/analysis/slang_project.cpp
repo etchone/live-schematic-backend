@@ -26,14 +26,22 @@
 namespace live_schematic {
 
 SourceRange source_range(slang::SourceRange range, const slang::SourceManager& sources) {
-    const auto start = sources.getFullyExpandedLoc(range.start());
+    auto start = range.start();
     auto end = range.end();
-    if (range.start().buffer() == end.buffer() && end.offset() > range.start().offset()) end -= 1;
-    end = sources.getFullyExpandedLoc(end);
+    // Prefer the original file location: expanded locations point at the
+    // including file for macro arguments, which would confuse line ranges.
+    if (start.buffer() != end.buffer()) {
+        start = sources.getFullyExpandedLoc(start);
+        end = sources.getFullyExpandedLoc(end);
+    }
+    if (end.offset() > start.offset() && start.buffer() == end.buffer()) end -= 1;
     if (!start || start == slang::SourceLocation::NoLocation) return {};
     const auto line = static_cast<int>(sources.getLineNumber(start));
     const auto last = end.buffer() == start.buffer() ? static_cast<int>(sources.getLineNumber(end)) : line;
-    return {sources.getFullPath(start.buffer()), line, std::max(line, last)};
+    std::error_code error;
+    const auto raw = sources.getFullPath(start.buffer());
+    auto file = std::filesystem::weakly_canonical(raw, error);
+    return {error ? raw : file, line, std::max(line, last)};
 }
 
 namespace {
@@ -208,47 +216,103 @@ void find_bodies(const Scope& scope, std::unordered_map<std::string_view, const 
     }
 }
 
+std::filesystem::file_time_type current_mtime(const std::filesystem::path& file) {
+    std::error_code error;
+    const auto mtime = std::filesystem::last_write_time(file, error);
+    return error ? std::filesystem::file_time_type{} : mtime;
+}
+
 }  // namespace
 
-std::vector<Module> analyze(const std::vector<SourceSnapshot>& sources, bool allow_missing_modules) {
+AnalysisResult analyze_project(const std::vector<SourceSnapshot>& sources,
+                               const std::vector<SourceSnapshot>& headers,
+                               const std::vector<std::filesystem::path>& include_dirs,
+                               const std::vector<std::string>& defines,
+                               bool discover_headers, bool allow_missing_modules) {
     slang::SourceManager manager;
-    std::vector<slang::SourceBuffer> buffers;
-    std::unordered_set<std::filesystem::path> files;
-    for (const auto& source : sources) {
-        if (files.insert(source.file).second) buffers.push_back(manager.assignText(source.file.generic_string(), source.text));
-    }
+    // Admitted snapshots are parsed as design files, so include lookup uses
+    // their in-memory text and never reopens them from disk.
+    std::unordered_set<std::filesystem::path> admitted;
+    if (sources.empty()) throw std::runtime_error("no RTL sources to analyze");
+    slang::Bag syntax_options;
+    slang::parsing::PreprocessorOptions preprocessor;
+    preprocessor.additionalIncludePaths = include_dirs;
+    preprocessor.predefines = defines;
+    syntax_options.set(preprocessor);
+
+    // Parse the registered sources first. Registered headers are recovered
+    // from the include buffers below instead of being registered twice.
     std::vector<std::shared_ptr<SyntaxTree>> trees;
-    for (const auto& buffer : buffers) {
-        trees.push_back(SyntaxTree::fromBuffer(buffer, manager));
+    auto add_tree = [&](const std::filesystem::path& file, std::string_view text) {
+        if (!admitted.insert(file).second) return;
+        const auto buffer = manager.assignText(file.generic_string(), text);
+        trees.push_back(SyntaxTree::fromBuffer(buffer, manager, syntax_options));
         check_errors(trees.back()->diagnostics(), manager);
-    }
+    };
+    // Parse the registered sources. Headers reach the design through their
+    // include buffers below, so each path is registered in the source manager
+    // exactly once and never duplicated.
+    for (const auto& source : sources) add_tree(source.file, source.text);
+
+    // Buffers opened by the preprocessor are the only headers that were really
+    // used, including transitive and repeated includes. Each is captured once.
+    std::vector<SourceSnapshot> discovered_headers;
+    std::vector<slang::SourceBuffer> new_headers;
     for (const auto id : manager.getAllBuffers()) {
-        const auto& path = manager.getFullPath(id);
-        if (manager.getIncludedFrom(id) && !path.empty() && !files.contains(path)) {
+        if (manager.getBufferKind(id) != slang::SourceManager::BufferKind::IncludeFile) continue;
+        const auto path = manager.getFullPath(id);
+        if (path.empty() || admitted.contains(path)) continue;
+        const auto registered = std::find_if(headers.begin(), headers.end(),
+                                             [&](const SourceSnapshot& item) { return item.file == path; });
+        if (!discover_headers && registered == headers.end()) {
             const auto from = manager.getIncludedFrom(id);
             const auto loc = source_range({from, from}, manager);
             throw std::runtime_error(loc.file.string() + ':' + std::to_string(loc.start_line) +
-                                     ": included file is outside the project snapshot: " + path.string());
+                                     ": include file is not registered in the project snapshot: " +
+                                     path.string());
         }
+        if (registered != headers.end()) continue;  // Registered and already a design unit.
+        const auto text = manager.getSourceText(id);
+        new_headers.push_back({text, nullptr, id});
+        discovered_headers.push_back({path, std::string(text), current_mtime(path)});
+    }
+    // Every header this analysis used is reported back so the caller can
+    // publish the exact snapshot set that produced the graph. Registered
+    // headers that no source opened still join the design as their own unit.
+    for (const auto& header : headers) {
+        bool opened = false;
+        for (const auto id : manager.getAllBuffers()) {
+            if (manager.getFullPath(id) == header.file) opened = true;
+        }
+        if (!opened) add_tree(header.file, header.text);
+        discovered_headers.push_back(header);
+    }
+    // Parse the discovered header buffers as separate units so their
+    // definitions join the design. Re-assigning their text would duplicate the
+    // buffer that the preprocessor already owns.
+    for (const auto& buffer : new_headers) {
+        trees.push_back(SyntaxTree::fromBuffer(buffer, manager, syntax_options));
+        check_errors(trees.back()->diagnostics(), manager);
     }
 
+    slang::Bag all_options;
+    all_options.set(preprocessor);
     CompilationOptions options;
-    // Elaborate one default view for every module that can be instantiated independently.
     {
-        Compilation definitions;
+        Compilation definitions(all_options);
         for (const auto& tree : trees) definitions.addSyntaxTree(tree);
         for (const auto* symbol : definitions.getDefinitions()) {
             if (symbol->kind != SymbolKind::Definition) continue;
             const auto& def = symbol->as<DefinitionSymbol>();
             if (def.definitionKind == DefinitionKind::Module &&
                 std::ranges::all_of(def.parameters, &DefinitionSymbol::ParameterDecl::hasDefault)) {
-                // These views refer to syntax data held by trees.
                 options.topModules.insert(def.name);
             }
         }
     }
     if (allow_missing_modules) options.flags |= CompilationFlags::IgnoreUnknownModules;
-    Compilation compilation(slang::Bag{options});
+    all_options.set(options);
+    Compilation compilation(all_options);
     for (const auto& tree : trees) compilation.addSyntaxTree(tree);
     check_errors(compilation.getAllDiagnostics(), manager);
 
@@ -266,7 +330,13 @@ std::vector<Module> analyze(const std::vector<SourceSnapshot>& sources, bool all
         }
     }
     check_errors(compilation.getAllDiagnostics(), manager);
-    return modules;
+    std::sort(discovered_headers.begin(), discovered_headers.end(),
+              [](const SourceSnapshot& a, const SourceSnapshot& b) { return a.file < b.file; });
+    return {std::move(modules), std::move(discovered_headers)};
+}
+
+std::vector<Module> analyze(const std::vector<SourceSnapshot>& sources, bool allow_missing_modules) {
+    return analyze_project(sources, {}, {}, {}, true, allow_missing_modules).modules;
 }
 
 }  // namespace live_schematic
