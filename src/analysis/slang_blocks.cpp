@@ -1,6 +1,7 @@
 #include "slang_blocks.hpp"
 
 #include <slang/ast/ASTVisitor.h>
+#include <slang/ast/symbols/BlockSymbols.h>
 #include <slang/syntax/AllSyntax.h>
 
 #include <cstdint>
@@ -13,6 +14,7 @@ namespace {
 using namespace slang::ast;
 using slang::syntax::SyntaxKind;
 using slang::syntax::SyntaxNode;
+using Names = std::unordered_map<const Symbol*, std::string>;
 using Symbols = std::unordered_set<const Symbol*>;
 
 const Expression& without_conversion(const Expression& expr) {
@@ -24,20 +26,21 @@ const Expression& without_conversion(const Expression& expr) {
 }
 
 struct AccessVisitor : ASTVisitor<AccessVisitor, VisitFlags::AllGood> {
-    const Symbols& signals;
+    const Names& signals;
     const ConditionalStatement* reset_guard;
     const std::string& block;
     std::vector<BlockAccess>& accesses;
     Symbols reads, writes;
 
-    AccessVisitor(const Symbols& signals, const ConditionalStatement* reset_guard,
+    AccessVisitor(const Names& signals, const ConditionalStatement* reset_guard,
                   const std::string& block, std::vector<BlockAccess>& accesses)
         : signals(signals), reset_guard(reset_guard), block(block), accesses(accesses) {}
 
     void record(const Symbol& symbol, bool write) {
         auto& seen = write ? writes : reads;
-        if (signals.contains(&symbol) && seen.insert(&symbol).second) {
-            accesses.push_back({block, std::string(symbol.name), write ? "write" : "read"});
+        const auto found = signals.find(&symbol);
+        if (found != signals.end() && seen.insert(&symbol).second) {
+            accesses.push_back({block, found->second, write ? "write" : "read"});
         }
     }
 
@@ -162,7 +165,7 @@ const Symbol* simple_signal(const Expression& expr) {
     return value ? &value->symbol : nullptr;
 }
 
-Event edge_event(const TimingControl& timing, const Symbols& signals) {
+Event edge_event(const TimingControl& timing, const Names& signals) {
     const auto* event = timing.as_if<SignalEventControl>();
     if (!event || event->iffCondition) return {};
     const auto* signal = simple_signal(event->expr);
@@ -185,7 +188,7 @@ const ConditionalStatement* match_reset(const Statement& stmt, const Event& even
 }
 
 std::pair<ClockDomain, const ConditionalStatement*> domain_for(const Statement& stmt,
-                                                               const Symbols& signals) {
+                                                               const Names& signals) {
     const auto* timed = leading_statement(stmt).as_if<TimedStatement>();
     if (!timed) return {};
     Event clock, reset;
@@ -205,10 +208,10 @@ std::pair<ClockDomain, const ConditionalStatement*> domain_for(const Statement& 
         clock = edge_event(timed->timing, signals);
         if (!clock.signal) return {};
     }
-    ClockDomain domain{{}, std::string(clock.signal->name), std::string(clock.edge), {}, {}};
+    ClockDomain domain{{}, signals.at(clock.signal), std::string(clock.edge), {}, {}};
     domain.id = domain.clock + ':' + domain.edge;
     if (reset.signal) {
-        domain.reset = reset.signal->name;
+        domain.reset = signals.at(reset.signal);
         domain.reset_edge = reset.edge;
         domain.id += ':' + domain.reset + ':' + domain.reset_edge;
     }
@@ -226,25 +229,30 @@ std::uint64_t token_hash(const SyntaxNode& syntax) {
     return hash;
 }
 
-}  // namespace
-
-void append_blocks(const InstanceBodySymbol& body, const slang::SourceManager& sources,
-                   Module& module) {
-    Symbols signals;
-    std::unordered_set<std::string_view> net_names;
-    for (const auto& net : module.nets) net_names.insert(net.name);
-    for (const auto& member : body.members()) {
-        if ((member.kind == SymbolKind::Net || member.kind == SymbolKind::Variable) &&
-            net_names.contains(member.name)) {
-            signals.insert(&member);
+// Visits body members and generate scopes in declaration order.
+template <class Visit>
+void walk_generate(const Scope& scope, Visit&& visit) {
+    for (const auto& symbol : scope.members()) {
+        if (symbol.kind == SymbolKind::GenerateBlock) {
+            const auto& block = symbol.as<GenerateBlockSymbol>();
+            if (!block.isUninstantiated) walk_generate(block, visit);
+        } else if (symbol.kind == SymbolKind::GenerateBlockArray) {
+            walk_generate(symbol.as<GenerateBlockArraySymbol>(), visit);
+        } else {
+            visit(symbol);
         }
     }
+}
 
+}  // namespace
+
+void append_blocks(const InstanceBodySymbol& body, const Names& signals,
+                   const slang::SourceManager& sources, Module& module) {
     std::unordered_map<std::string, unsigned> names;
     std::unordered_set<std::string> domains;
-    for (const auto& member : body.members()) {
+    walk_generate(body, [&](const Symbol& member) {
         const auto* syntax = member.getSyntax();
-        if (!syntax) continue;
+        if (!syntax) return;
         auto* location = syntax;
         const auto* process = member.as_if<ProceduralBlockSymbol>();
         const auto* assignment = member.as_if<ContinuousAssignSymbol>();
@@ -259,12 +267,14 @@ void append_blocks(const InstanceBodySymbol& body, const slang::SourceManager& s
                 if (declaration.assignments.size() == 1) syntax = location;
             }
         }
-        if (kind.empty()) continue;
+        if (kind.empty()) return;
 
         auto [domain, guard] = process ? domain_for(process->getBody(), signals)
                                        : std::pair<ClockDomain, const ConditionalStatement*>{};
         if (!domain.id.empty() && domains.insert(domain.id).second) module.domains.push_back(domain);
 
+        // Identical syntax in repeated generate iterations is told apart by
+        // appearance order, in the same way as module-level blocks.
         auto name = std::string(kind) + '@' + std::to_string(token_hash(*syntax));
         if (const auto ordinal = ++names[name]; ordinal > 1) name += ':' + std::to_string(ordinal);
         module.blocks.push_back({name, std::string(kind), source_range(location->sourceRange(), sources),
@@ -274,7 +284,7 @@ void append_blocks(const InstanceBodySymbol& body, const slang::SourceManager& s
         AccessVisitor accesses(signals, guard, name, module.accesses);
         if (process) process->getBody().visit(accesses);
         else assignment->getAssignment().visit(accesses);
-    }
+    });
 }
 
 }  // namespace live_schematic

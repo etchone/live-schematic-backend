@@ -87,8 +87,9 @@ void serve(ProjectService& service, std::uint16_t port) {
         return service.module_source(request.param(":name").as<std::string>());
     }));
     Rest::Routes::Get(router, "/api/modules/:name/instances/:instance/source", get_route([&service](const Rest::Request& request) {
+        // Hierarchical names carry array indexes such as g%5B0%5D.u.
         return service.instance_source(request.param(":name").as<std::string>(),
-                                       request.param(":instance").as<std::string>());
+                                       url_decode(request.param(":instance").as<std::string>()));
     }));
     Rest::Routes::Post(router, "/api/reparse", [&service](const Rest::Request& request, Http::ResponseWriter response) {
         if (!request.body().empty()) {

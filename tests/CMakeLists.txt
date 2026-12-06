@@ -53,4 +53,9 @@ if(TARGET live-schematic-backend)
         COMMAND ${Python3_EXECUTABLE} ${CMAKE_CURRENT_SOURCE_DIR}/test_parameter_variants.py
                 --executable $<TARGET_FILE:live-schematic-backend>)
     set_tests_properties(backend_parameter_variants PROPERTIES TIMEOUT 120)
+    add_test(
+        NAME backend_generate_hierarchy
+        COMMAND ${Python3_EXECUTABLE} ${CMAKE_CURRENT_SOURCE_DIR}/test_generate_hierarchy.py
+                --executable $<TARGET_FILE:live-schematic-backend>)
+    set_tests_properties(backend_generate_hierarchy PROPERTIES TIMEOUT 120)
 endif()

@@ -22,6 +22,7 @@
 #include <limits>
 #include <map>
 #include <stdexcept>
+#include <unordered_map>
 #include <unordered_set>
 
 namespace live_schematic {
@@ -80,7 +81,7 @@ std::map<std::string, std::string> parameter_map(const InstanceBodySymbol& body,
     return result;
 }
 
-Net net(const ValueSymbol& symbol) {
+Net net(const ValueSymbol& symbol, std::string name) {
     const auto& type = symbol.getType();
     const auto* syntax = symbol.getDeclaredType()->getTypeSyntax();
     auto text = type.toString();
@@ -88,14 +89,41 @@ Net net(const ValueSymbol& symbol) {
         text.replace(0, 5, "reg");
     }
     if (symbol.kind == SymbolKind::Net) {
-        const auto name = symbol.as<NetSymbol>().netType.name;
+        const auto net_type = symbol.as<NetSymbol>().netType.name;
         if (!syntax || syntax->kind == SyntaxKind::ImplicitType) {
-            if (text.starts_with("logic")) text.replace(0, 5, name);
+            if (text.starts_with("logic")) text.replace(0, 5, net_type);
         } else {
-            text = std::string(name) + ' ' + text;
+            text = std::string(net_type) + ' ' + text;
         }
     }
-    return {std::string(symbol.name), std::move(text), bit_width(type)};
+    return {std::move(name), std::move(text), bit_width(type)};
+}
+
+// A symbol's path relative to the elaborated module body. Generate blocks and
+// arrays keep their index or Slang-synthesized name, e.g. g[0].u or arr[0].
+std::string local_name(const Symbol& symbol, const InstanceBodySymbol& body) {
+    const auto prefix = body.getHierarchicalPath() + '.';
+    auto path = symbol.getHierarchicalPath();
+    if (path.starts_with(prefix)) path.erase(0, prefix.size());
+    return path;
+}
+
+// Visits body members and generate scopes in declaration order. Submodules are
+// separate graphs and are never entered.
+template <class Visit>
+void walk_scope(const Scope& scope, Visit&& visit) {
+    for (const auto& symbol : scope.members()) {
+        if (symbol.kind == SymbolKind::GenerateBlock) {
+            const auto& block = symbol.as<GenerateBlockSymbol>();
+            if (!block.isUninstantiated) walk_scope(block, visit);
+        } else if (symbol.kind == SymbolKind::GenerateBlockArray) {
+            walk_scope(symbol.as<GenerateBlockArraySymbol>(), visit);
+        } else if (symbol.kind == SymbolKind::InstanceArray) {
+            walk_scope(symbol.as<InstanceArraySymbol>(), visit);
+        } else {
+            visit(symbol);
+        }
+    }
 }
 
 SourceRange instance_range(const Symbol& symbol, const slang::SourceManager& sources) {
@@ -147,7 +175,8 @@ void write_connection(const Expression& expr, AddEndpoint add) {
     }
 }
 
-void connect(const InstanceSymbol& child, const InstanceBodySymbol& owner, Module& module) {
+void connect(const InstanceSymbol& child, const std::string& instance,
+             const std::unordered_map<const Symbol*, std::string>& names, Module& module) {
     for (const auto* conn : child.getPortConnections()) {
         if (conn->port.kind != SymbolKind::Port || conn->port.name.empty()) continue;
         const auto* expr = conn->getExpression();
@@ -155,11 +184,10 @@ void connect(const InstanceSymbol& child, const InstanceBodySymbol& owner, Modul
         const auto& port = conn->port.as<PortSymbol>();
         std::unordered_set<const Symbol*> reads, writes;
         auto add = [&](const Symbol& symbol, bool write) {
-            if (symbol.getParentScope() != &owner ||
-                (symbol.kind != SymbolKind::Net && symbol.kind != SymbolKind::Variable) ||
-                !(write ? writes : reads).insert(&symbol).second) return;
-            module.endpoints.push_back({std::string(symbol.name), std::string(child.name),
-                                        std::string(port.name), write ? "driver" : "consumer"});
+            const auto found = names.find(&symbol);
+            if (found == names.end() || !(write ? writes : reads).insert(&symbol).second) return;
+            module.endpoints.push_back({found->second, instance, std::string(port.name),
+                                        write ? "driver" : "consumer"});
         };
         if (port.direction != ArgumentDirection::Out) read_connection(*expr, add);
         if (port.direction != ArgumentDirection::In) write_connection(*expr, add);
@@ -172,36 +200,42 @@ Module build_module(const InstanceBodySymbol& body, const slang::SourceManager& 
     module.name = def.name;
     module.parameters = parameter_map(body);
     module.source = source_range(def.getSyntax()->sourceRange(), sources);
-    std::unordered_set<std::string_view> nets;
-    for (const auto& symbol : body.members()) {
-        if (symbol.kind == SymbolKind::Net || symbol.kind == SymbolKind::Variable) {
-            module.nets.push_back(net(symbol.as<ValueSymbol>()));
-            nets.insert(symbol.name);
-        }
-    }
+    // Every net and variable in the body and its generate scopes is one module
+    // net named by its flattened path; the map resolves connection endpoints.
+    std::unordered_map<const Symbol*, std::string> names;
+    std::unordered_set<std::string> nets;
+    walk_scope(body, [&](const Symbol& symbol) {
+        if (symbol.kind != SymbolKind::Net && symbol.kind != SymbolKind::Variable) return;
+        auto name = local_name(symbol, body);
+        nets.insert(name);
+        names.emplace(&symbol, name);
+        module.nets.push_back(net(symbol.as<ValueSymbol>(), std::move(name)));
+    });
     for (const auto* symbol : body.getPortList()) {
         if (symbol->kind != SymbolKind::Port || symbol->name.empty()) continue;
         const auto& port = symbol->as<PortSymbol>();
         module.ports.push_back({std::string(port.name), direction(port.direction)});
-        if (nets.insert(port.name).second) {
+        if (nets.insert(std::string(port.name)).second) {
             module.nets.push_back({std::string(port.name), port.getType().toString(), bit_width(port.getType())});
         }
     }
-    for (const auto& symbol : body.members()) {
-        if (symbol.kind == SymbolKind::Instance && symbol.as<InstanceSymbol>().isModule()) {
+    walk_scope(body, [&](const Symbol& symbol) {
+        if (symbol.kind == SymbolKind::Instance) {
             const auto& child = symbol.as<InstanceSymbol>();
-            module.instances.push_back({std::string(child.name), std::string(child.getDefinition().name),
+            if (!child.isModule()) return;
+            auto name = local_name(child, body);
+            module.instances.push_back({name, std::string(child.getDefinition().name),
                                         instance_range(child, sources), parameter_map(child.body)});
-            connect(child, body, module);
+            connect(child, name, names, module);
         } else if (symbol.kind == SymbolKind::UninstantiatedDef) {
             const auto& child = symbol.as<UninstantiatedDefSymbol>();
             if (!child.isChecker()) {
-                module.instances.push_back({std::string(child.name), std::string(child.definitionName),
+                module.instances.push_back({local_name(child, body), std::string(child.definitionName),
                                             instance_range(child, sources), {}});
             }
         }
-    }
-    append_blocks(body, sources, module);
+    });
+    append_blocks(body, names, sources, module);
     return module;
 }
 
