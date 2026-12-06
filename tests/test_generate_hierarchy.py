@@ -129,7 +129,7 @@ def source_key(location):
 
 
 def check_schema(db):
-    expect_version(db, 5)
+    expect_version(db, 6)
     with closing(sqlite3.connect(db.as_uri() + "?mode=ro", uri=True)) as conn:
         tables = {row[0] for row in conn.execute(
             "SELECT name FROM sqlite_master WHERE type = 'table'")}
@@ -340,21 +340,35 @@ def check_database_rows(db, module, graph):
 
 
 def set_layout(db, table, name, module, layout):
+    """Write a layout into every parameter variant of ``module``.
+
+    Layouts are per variant now, so a variant-agnostic fixture write has to
+    name every variant row instead of letting a single-row subquery pick one.
+    """
     with closing(sqlite3.connect(db)) as conn, conn:
-        equal(conn.execute(
-            f"UPDATE {table} SET layout_json = ? WHERE name = ? AND module_id = "
-            "(SELECT id FROM modules WHERE name = ? AND is_default = 1)",
-            (json.dumps(layout), name, module)).rowcount, 1, f"{table}.{name} layout update")
+        variants = [row[0] for row in conn.execute(
+            "SELECT parameters FROM modules WHERE name = ? ORDER BY parameters", (module,))]
+        require(variants, f"{module} is not published, so {table}.{name} cannot be laid out")
+        for parameters in variants:
+            equal(conn.execute(
+                f"UPDATE {table} SET layout_json = ? WHERE name = ? AND module_id = "
+                "(SELECT id FROM modules WHERE name = ? AND parameters = ?)",
+                (json.dumps(layout), name, module, parameters)).rowcount, 1,
+                f"{table}.{name} layout update of {module} {parameters}")
 
 
 def stored_layouts(db, table, module):
     rows = query(db, f"""
-        SELECT t.name, t.layout_json FROM {table} t JOIN modules m ON m.id = t.module_id
-        WHERE m.name = ? AND m.is_default = 1 AND t.layout_json IS NOT NULL
+        SELECT m.is_default, t.name, t.layout_json FROM {table} t JOIN modules m ON m.id = t.module_id
+        WHERE m.name = ? AND t.layout_json IS NOT NULL
     """, (module,))
-    names = [name for name, _ in rows]
+    # Only the default variant's rows are reported: the caller compares the
+    # REST graph, which is always read through the default variant, so other
+    # variants' layouts must not appear here.
+    rows = [row for row in rows if row[0] == 1]
+    names = [name for _, name, _ in rows]
     equal(len(names), len(set(names)), f"{module} {table} layout rows are unique")
-    return {name: json.loads(text) for name, text in rows}
+    return {name: json.loads(text) for _, name, text in rows}
 
 
 def check_layouts(port, db, expected_instances, expected_nets, context):

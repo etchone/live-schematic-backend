@@ -141,7 +141,7 @@ def expect_version(db, version):
 
 
 def write_layouts(db):
-    """Give the instance and net layouts in the committed v5 database."""
+    """Give the instance and net layouts in the committed v6 database."""
     with closing(sqlite3.connect(db)) as conn, conn:
         for table, entity, layout in (("instances", "u_sink", json.dumps(INSTANCE_LAYOUT)),
                                       ("nets", "a", json.dumps(NET_LAYOUT))):
@@ -163,9 +163,9 @@ def test_signals(executable):
         database = cwd / "signals.db"
         with service(executable, cwd, manifest, database) as port:
             check_graph(port, database, source)
-            expect_version(database, 5)
+            expect_version(database, 6)
 
-        # Layouts live in the committed v5 schema. A publish write failure must
+        # Layouts live in the committed v6 schema. A publish write failure must
         # leave that schema, its version, and the layouts exactly as they were.
         write_layouts(database)
         with closing(sqlite3.connect(database)) as conn, conn:
@@ -178,19 +178,19 @@ def test_signals(executable):
         committed = snapshot(database)
         expect_startup_failure(executable, cwd, manifest, database, "publish write failure",
                                diagnostic="fixture publish write failure")
-        equal(snapshot(database), committed, "failed publish preserves the v5 schema and layouts")
-        expect_version(database, 5)
+        equal(snapshot(database), committed, "failed publish preserves the v6 schema and layouts")
+        expect_version(database, 6)
         with closing(sqlite3.connect(database)) as conn, conn:
             conn.execute("DROP TRIGGER fail_publish")
         with service(executable, cwd, manifest, database) as port:
             check_graph(port, database, source, layouts=True)
-            expect_version(database, 5)
+            expect_version(database, 6)
 
         shifted = "// Shift source ranges on the next import.\n" + fixture
         source.write_text(shifted, encoding="utf-8")
         with service(executable, cwd, manifest, database) as port:
             check_graph(port, database, source, offset=1, layouts=True)
-            expect_version(database, 5)
+            expect_version(database, 6)
         baseline = snapshot(database)
         invalid = shifted.replace("assign a = b & c;", "assign a = ;", 1)
         require(invalid != shifted, "malformed syntax fixture must replace the original assign")

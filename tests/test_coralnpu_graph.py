@@ -150,18 +150,52 @@ def check_handshake(port, db, project, offset=0, layout=None):
         equal(endpoints, Counter(expected), f"handshake_ff {net} cross-file endpoints")
 
 
+ALIGNER_DEFAULT = {"N": "8", "T": "logic[7:0]"}
+
+
 def save_layouts(db):
+    """Write a layout into the module variants that exist before the reparse.
+
+    Layouts are per parameter variant, so a variant-agnostic fixture write has
+    to name every published variant row instead of letting a single-row
+    subquery pick one.  ``restore_layouts`` afterwards puts the same layout on
+    the variants the reparse created; see ``test_coralnpu_graph`` for why the
+    Aligner gains a variant with the new lane count.
+    """
+    restore_layouts(db)
+
+
+def restore_layouts(db):
+    """Give every current row of the two objects the layout the fixture expects."""
     with closing(sqlite3.connect(db)) as conn, conn:
-        count = conn.execute("""
-            UPDATE nets SET layout_json = ?
-            WHERE name = 'output_valid_map' AND module_id = (SELECT id FROM modules WHERE name = 'Aligner')
-        """, (json.dumps(NET_LAYOUT),)).rowcount
-        equal(count, 1, "updated Aligner net layout rows")
-        count = conn.execute("""
-            UPDATE instances SET layout_json = ?
-            WHERE name = 'data_reg' AND module_id = (SELECT id FROM modules WHERE name = 'handshake_ff')
-        """, (json.dumps(INSTANCE_LAYOUT),)).rowcount
-        equal(count, 1, "updated handshake_ff instance layout rows")
+        for table, entity, module, layout in (
+            ("nets", "output_valid_map", "Aligner", NET_LAYOUT),
+            ("instances", "data_reg", "handshake_ff", INSTANCE_LAYOUT),
+        ):
+            count = conn.execute(f"""
+                UPDATE {table} SET layout_json = ?
+                WHERE name = ? AND module_id IN (SELECT id FROM modules WHERE name = ?)
+            """, (json.dumps(layout), entity, module)).rowcount
+            require(count >= 1, f"{module}.{entity} has no row to give a layout")
+            equal({row[0] for row in conn.execute(f"""
+                SELECT layout_json FROM {table}
+                WHERE name = ? AND module_id IN (SELECT id FROM modules WHERE name = ?)
+            """, (entity, module))}, {json.dumps(layout)},
+                  f"every {module}.{entity} row carries the layout")
+
+
+def check_aligner_layouts(db):
+    """Every Aligner variant row of output_valid_map carries the fixture layout."""
+    with closing(sqlite3.connect(db.as_uri() + "?mode=ro", uri=True)) as conn:
+        equal([row[0] for row in conn.execute(
+            "SELECT parameters FROM modules WHERE name = 'Aligner' ORDER BY parameters")],
+              ['{"N":"4","T":"logic[7:0]"}'],
+              "the lane-count change leaves exactly the re-elaborated Aligner variant")
+        equal(conn.execute("""
+            SELECT m.parameters, n.name, n.layout_json FROM nets n JOIN modules m ON m.id = n.module_id
+            WHERE m.name = 'Aligner' AND n.name = 'output_valid_map'
+        """).fetchall(), [('{"N":"4","T":"logic[7:0]"}', "output_valid_map", json.dumps(NET_LAYOUT))],
+              "the Aligner variant keeps its own output_valid_map layout")
 
 
 def test_coralnpu_graph(executable, coral_root):
@@ -189,7 +223,23 @@ def test_coralnpu_graph(executable, coral_root):
             require(changed != source, "Aligner fixture contains the pinned default lane count")
             aligner.write_text("// Shift source ranges.\n" + changed, encoding="utf-8")
 
+            # The new lane count retires the N=8 Aligner variant, so its rows and
+            # layouts go with it (contract item 2).  Layouts are per variant and
+            # never copied, so the newly published N=4 variant starts without
+            # one; the fixture gives it its own copy because this test is about
+            # graph identity, not layout propagation (test_layout_api and
+            # test_parameter_variants cover the independence itself).
             post(port, "/api/reparse/file", file_body(SOURCES[0].as_posix()))
+            with closing(sqlite3.connect(db.as_uri() + "?mode=ro", uri=True)) as conn:
+                equal(conn.execute("""
+                    SELECT m.parameters, n.layout_json FROM nets n
+                    JOIN modules m ON m.id = n.module_id
+                    WHERE m.name = 'Aligner' AND n.name = 'output_valid_map'
+                    ORDER BY m.parameters
+                """).fetchall(), [('{"N":"4","T":"logic[7:0]"}', None)],
+                      "the retired Aligner variant took its layout, the new one has none")
+            restore_layouts(db)
+            check_aligner_layouts(db)
             equal(check_aligner(port, db, aligner, lanes=4, offset=1, layout=NET_LAYOUT),
                   block_names, "Aligner process identifiers across the reparse")
             check_fifo(port, db, fifo)
@@ -197,6 +247,7 @@ def test_coralnpu_graph(executable, coral_root):
 
             post(port, "/api/reparse/file", file_body(handshake))
             check_handshake(port, db, project, offset=1, layout=INSTANCE_LAYOUT)
+            check_aligner_layouts(db)
             check_aligner(port, db, aligner, lanes=4, offset=1, layout=NET_LAYOUT)
 
 

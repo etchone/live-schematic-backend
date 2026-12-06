@@ -68,6 +68,7 @@ TYPED_PARAMETERS = {"W": "8", "D": "16", "T": "logic[3:0]"}
 DEFAULT_JSON = '{"D":"16","T":"logic[7:0]","W":"8"}'
 NARROW_JSON = '{"D":"8","T":"logic[7:0]","W":"4"}'
 TYPED_JSON = '{"D":"16","T":"logic[3:0]","W":"8"}'
+W2_JSON = '{"D":"4","T":"logic[7:0]","W":"2"}'
 DEFAULT_WIDTHS = {"din": 8, "dout": 16, "tin": 8, "tout": 8}
 NARROW_WIDTHS = {"din": 4, "dout": 8, "tin": 8, "tout": 8}
 TYPED_WIDTHS = {"din": 8, "dout": 16, "tin": 4, "tout": 4}
@@ -75,6 +76,11 @@ MODULE_FIELDS = {"name", "source", "ports", "instances", "nets", "blocks", "doma
                  "parameters", "logic_blocks"}
 INSTANCE_LAYOUT = {"x": 17, "y": 29}
 NET_LAYOUT = {"points": [[1, 2], [3, 4]]}
+# Written into a non-default variant that the default variant already shares a
+# name with.  The two layouts must stay apart across writes and reparses.
+NARROW_NET_LAYOUT = {"points": [[8, 9], [10, 11]]}
+TYPED_INSTANCE_LAYOUT = {"x": 51, "y": 62}
+TYPED_NET_LAYOUT = {"points": [[5, 6], [7, 8]]}
 FILE_REPARSE = "/api/reparse/file"
 FULL_REPARSE = "/api/reparse"
 
@@ -114,7 +120,7 @@ def check_module(graph, name, parameters, widths, context):
 
 
 def check_schema(db):
-    expect_version(db, 5)
+    expect_version(db, 6)
     with closing(sqlite3.connect(db.as_uri() + "?mode=ro", uri=True)) as conn:
         for table, column, kind in (
             ("modules", "parameters", "TEXT"),
@@ -202,7 +208,6 @@ def expect_failure(port, path, status, db, label):
 
 def check_initial(port, db):
     check_schema(db)
-
     leaf = check_module(get(port, module_url("leaf")), "leaf", DEFAULT_PARAMETERS,
                         DEFAULT_WIDTHS, "default leaf")
     require("L" not in leaf["parameters"], "localparam L leaked into the default parameters")
@@ -290,25 +295,122 @@ def set_layout(db, table, entity, module, layout, default_only=False):
         equal(count, 1, f"updated {table}.{entity} layout rows")
 
 
+def set_variant_layout(db, table, entity, module, parameters, layout):
+    """Write one layout row of exactly one (module name, parameter mapping) variant."""
+    with closing(sqlite3.connect(db)) as conn, conn:
+        rows = conn.execute("SELECT id FROM modules WHERE name = ? AND parameters = ?",
+                            (module, parameters)).fetchall()
+        equal(len(rows), 1, f"{module} publishes exactly one {parameters} variant")
+        count = conn.execute(f"UPDATE {table} SET layout_json = ? WHERE name = ? AND module_id = ?",
+                             (json.dumps(layout), entity, rows[0][0])).rowcount
+        equal(count, 1, f"updated {table}.{entity} layout of {module} {parameters}")
+
+
+def variant_layouts(db, table, module, entity):
+    """{parameter text: stored layout} of one object across every module variant."""
+    rows = query(db, f"""
+        SELECT m.parameters, t.layout_json FROM {table} t JOIN modules m ON m.id = t.module_id
+        WHERE m.name = ? AND t.name = ? ORDER BY m.parameters
+    """, (module, entity))
+    return {parameters: None if text is None else json.loads(text) for parameters, text in rows}
+
+
+def assert_variant_parameters(port, db):
+    """The layout checks below read exactly these variants; fail if one is missing."""
+    for parameters in (DEFAULT_PARAMETERS, NARROW_PARAMETERS, TYPED_PARAMETERS):
+        equal(get(port, module_url("leaf", **parameters))["parameters"], parameters,
+              f"the fixture publishes the {parameters} leaf variant")
+    equal(get(port, module_url("top"))["parameters"], {}, "the fixture publishes top unparameterized")
+    equal(variants(db, "leaf"), ({DEFAULT_JSON, NARROW_JSON, TYPED_JSON}, [DEFAULT_JSON]),
+          "the layout fixture publishes the three leaf variants")
+
+
 def check_layout(port, parameters, net_layout, context):
     graph = get(port, module_url("leaf", **parameters))
     equal(graph["parameters"], parameters, f"{context} parameters")
     nets = named(graph["nets"], f"{context} nets")
+    equal(sorted(nets), ["din", "dout", "tin", "tout"], f"{context} net names")
     equal(nets["din"]["layout"], net_layout, f"{context} din layout")
     equal(nets["dout"]["layout"], None, f"{context} dout layout")
 
 
 def check_layouts(port, db):
+    """Layouts belong to one parameter variant and never leak into another."""
+    # Every assertion below reads the same three leaf variants by name, so
+    # prove first that they exist exactly as the fixture constants describe.
+    assert_variant_parameters(port, db)
+    # Both writes happen inside one publish, exactly as the old test did: the
+    # first layout is written into the default variant only, while the other
+    # variants' rows of the same names stay NULL.
     set_layout(db, "nets", "din", "leaf", NET_LAYOUT, default_only=True)
     set_layout(db, "instances", "u_default", "top", INSTANCE_LAYOUT)
-    # A full reparse publishes new rows; layouts follow module/local names.
     post(port, FULL_REPARSE)
-    check_layout(port, {"W": "8", "D": "16", "T": "logic[7:0]"}, NET_LAYOUT, "default layout")
-    check_layout(port, {"W": "4", "D": "8", "T": "logic[7:0]"}, NET_LAYOUT, "narrow layout")
-    check_layout(port, {"W": "8", "D": "16", "T": "logic[3:0]"}, NET_LAYOUT, "typed layout")
+    check_layout(port, DEFAULT_PARAMETERS, NET_LAYOUT, "default layout")
+    check_layout(port, NARROW_PARAMETERS, None, "narrow layout")
+    check_layout(port, TYPED_PARAMETERS, None, "typed layout")
+    equal(variant_layouts(db, "nets", "leaf", "din"), {
+        DEFAULT_JSON: NET_LAYOUT, NARROW_JSON: None, TYPED_JSON: None,
+    }, "only the default variant net row carries a layout after the reparse")
+    equal(query(db, """
+        SELECT m.parameters, n.layout_json FROM nets n JOIN modules m ON m.id = n.module_id
+        WHERE m.name = 'leaf' AND n.name = 'din' ORDER BY m.parameters
+    """), [(TYPED_JSON, None), (DEFAULT_JSON, json.dumps(NET_LAYOUT)), (NARROW_JSON, None)],
+          "the stored din layout text of every variant after the reparse")
     top = get(port, module_url("top"))
     equal(named(top["instances"], "top instances")["u_default"]["layout"], INSTANCE_LAYOUT,
           "top instance layout after reparse")
+
+    # The core assertion of this node: a second variant keeps its own layout.
+    set_variant_layout(db, "nets", "din", "leaf", NARROW_JSON, NARROW_NET_LAYOUT)
+    set_variant_layout(db, "instances", "u_typed", "top", "{}", TYPED_INSTANCE_LAYOUT)
+    set_variant_layout(db, "nets", "tout", "leaf", TYPED_JSON, TYPED_NET_LAYOUT)
+    equal(variant_layouts(db, "nets", "leaf", "din"), {
+        DEFAULT_JSON: NET_LAYOUT, NARROW_JSON: NARROW_NET_LAYOUT, TYPED_JSON: None,
+    }, "net din holds a different layout in the default and the narrow variant")
+    equal(query(db, """
+        SELECT m.parameters, n.layout_json FROM nets n JOIN modules m ON m.id = n.module_id
+        WHERE m.name = 'leaf' AND n.name = 'din' ORDER BY m.parameters
+    """), [(TYPED_JSON, None), (DEFAULT_JSON, json.dumps(NET_LAYOUT)),
+           (NARROW_JSON, json.dumps(NARROW_NET_LAYOUT))],
+          "the stored din layout text of every variant before the reparse")
+    check_layout(port, DEFAULT_PARAMETERS, NET_LAYOUT, "default layout before the reparse")
+    check_layout(port, NARROW_PARAMETERS, NARROW_NET_LAYOUT, "narrow layout before the reparse")
+    check_layout(port, TYPED_PARAMETERS, None, "typed din layout before the reparse")
+    typed = named(get(port, module_url("leaf", **TYPED_PARAMETERS))["nets"], "typed nets")
+    equal(typed["tout"]["layout"], TYPED_NET_LAYOUT, "typed tout layout before the reparse")
+    equal(variant_layouts(db, "nets", "leaf", "tout"), {
+        DEFAULT_JSON: None, NARROW_JSON: None, TYPED_JSON: TYPED_NET_LAYOUT,
+    }, "net tout holds a layout only in the typed variant before the reparse")
+    equal(named(get(port, module_url("top"))["instances"], "top instances")["u_typed"]["layout"],
+          TYPED_INSTANCE_LAYOUT, "typed instance layout before the reparse")
+
+    # A publish must rebind each layout inside its own variant, never copy or
+    # overwrite across variants (contract items 2 and 3).
+    post(port, FULL_REPARSE)
+    check_layout(port, DEFAULT_PARAMETERS, NET_LAYOUT, "default layout after the reparse")
+    check_layout(port, NARROW_PARAMETERS, NARROW_NET_LAYOUT, "narrow layout after the reparse")
+    check_layout(port, TYPED_PARAMETERS, None, "typed din layout after the reparse")
+    typed = named(get(port, module_url("leaf", **TYPED_PARAMETERS))["nets"], "typed nets")
+    equal(typed["tout"]["layout"], TYPED_NET_LAYOUT, "typed tout layout after the reparse")
+    equal(variant_layouts(db, "nets", "leaf", "din"), {
+        DEFAULT_JSON: NET_LAYOUT, NARROW_JSON: NARROW_NET_LAYOUT, TYPED_JSON: None,
+    }, "the reparsed din rows keep the layouts of their own variant")
+    equal(variant_layouts(db, "nets", "leaf", "tout"), {
+        DEFAULT_JSON: None, NARROW_JSON: None, TYPED_JSON: TYPED_NET_LAYOUT,
+    }, "the reparsed tout rows keep the layout of the typed variant")
+    equal(query(db, """
+        SELECT m.parameters, n.layout_json FROM nets n JOIN modules m ON m.id = n.module_id
+        WHERE m.name = 'leaf' AND n.name = 'din' ORDER BY m.parameters
+    """), [(TYPED_JSON, None), (DEFAULT_JSON, json.dumps(NET_LAYOUT)),
+           (NARROW_JSON, json.dumps(NARROW_NET_LAYOUT))],
+          "the stored din layout text of every variant after the reparse")
+    top = get(port, module_url("top"))
+    equal(named(top["instances"], "top instances")["u_default"]["layout"], INSTANCE_LAYOUT,
+          "default instance layout after the second reparse")
+    equal(named(top["instances"], "top instances")["u_typed"]["layout"], TYPED_INSTANCE_LAYOUT,
+          "typed instance layout after the second reparse")
+    equal(variant_layouts(db, "instances", "top", "u_default"), {"{}": INSTANCE_LAYOUT},
+          "top stores the instance layout in its only variant")
 
 
 def check_reparse(port, db, top_source):
@@ -321,16 +423,31 @@ def check_reparse(port, db, top_source):
                           {"din": 2, "dout": 4, "tin": 8, "tout": 8}, "new variant")
     equal(narrow["source"], before["source"], "new variant keeps the module source")
     equal(get(port, module_url("leaf")), before, "default variant is unchanged by the reparse")
-    equal(variants(db, "leaf"), ({DEFAULT_JSON, TYPED_JSON, '{"D":"4","T":"logic[7:0]","W":"2"}'},
+    equal(variants(db, "leaf"), ({DEFAULT_JSON, TYPED_JSON, W2_JSON},
                                  [DEFAULT_JSON]), "retired variant rows are replaced")
     equal(instance_target(db, "top", "u_narrow"),
           ('{"D":"4","T":"logic[7:0]","W":"2"}', "leaf",
            '{"D":"4","T":"logic[7:0]","W":"2"}'), "reparsed instance target")
-    check_layout(port, {"W": "2", "D": "4", "T": "logic[7:0]"}, NET_LAYOUT,
-                 "new variant layout")
+    # The retired W=4 variant took its layout with it; the new W=2 variant is
+    # not given a copy of it (contract item 2), and the variants that survive
+    # keep exactly what they held before the reparse.
+    check_layout(port, {"W": "2", "D": "4", "T": "logic[7:0]"}, None, "new variant layout")
+    check_layout(port, DEFAULT_PARAMETERS, NET_LAYOUT, "default layout after the variant change")
+    check_layout(port, TYPED_PARAMETERS, None, "typed layout after the variant change")
+    equal(variant_layouts(db, "nets", "leaf", "din"), {
+        DEFAULT_JSON: NET_LAYOUT, W2_JSON: None, TYPED_JSON: None,
+    }, "the surviving variants keep their own din layouts after the variant change")
+    equal(variant_layouts(db, "nets", "leaf", "tout"), {
+        DEFAULT_JSON: None, W2_JSON: None, TYPED_JSON: TYPED_NET_LAYOUT,
+    }, "the typed variant also keeps its own tout layout after the variant change")
+    equal(query(db, """
+        SELECT m.parameters, n.layout_json FROM nets n JOIN modules m ON m.id = n.module_id
+        WHERE m.name = 'leaf' AND n.name = 'din' ORDER BY m.parameters
+    """), [(TYPED_JSON, None), (DEFAULT_JSON, json.dumps(NET_LAYOUT)), (W2_JSON, None)],
+          "the retired variant's layout text does not move to another variant")
     top = get(port, module_url("top"))
-    equal(named(top["instances"], "top instances")["u_default"]["layout"], INSTANCE_LAYOUT,
-          "top instance layout after the coverage change")
+    equal(named(top["instances"], "top instances")["u_typed"]["layout"], TYPED_INSTANCE_LAYOUT,
+          "typed instance layout after the coverage change")
 
 
 def test_parameter_variants(executable):

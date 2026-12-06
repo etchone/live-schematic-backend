@@ -156,7 +156,7 @@ def source_state(paths):
 
 def expect_version(db):
     with closing(sqlite3.connect(db.as_uri() + "?mode=ro", uri=True)) as conn:
-        equal(conn.execute("PRAGMA user_version").fetchone(), (5,), "SQLite schema version")
+        equal(conn.execute("PRAGMA user_version").fetchone(), (6,), "SQLite schema version")
         equal(conn.execute("PRAGMA foreign_key_check").fetchall(), [], "SQLite foreign keys")
 
 
@@ -584,14 +584,13 @@ def check_parsed_fields(port, db, sources):
 
 
 def check_variants(port, db):
-    """Contract 8: a write is read back through the same variant it was written to.
+    """Contract 8: every parameter variant owns its layouts, written or reparsed.
 
     Reads and writes resolve the query string the same way, so ``PUT ?W=4``
-    writes the W=4 row and ``GET ?W=4`` reads that row back unchanged.  A
-    default-variant GET reads the default row, which may still be empty: the
-    variant-to-variant sharing only happens when a publish (a full reparse)
-    collapses ``MAX(layout_json)`` by name.  The collapse winner is derived
-    from the stored rows rather than hard-coded.
+    writes the W=4 row and ``GET ?W=4`` reads that row back unchanged, while the
+    other variants keep their own (possibly empty) rows.  A full reparse
+    republishes every variant and rebinds each layout inside the variant that
+    owned it: no layout is copied, shared, or collapsed across variants.
     """
     # check_parsed_fields wrote a W=4 layout; move it out of the way so every
     # assertion below starts from a known state.
@@ -602,24 +601,28 @@ def check_variants(port, db):
           "the W=4 leaf variant starts with no layout")
     equal(layouts(port, "leaf", WIDE_LEAF), ({}, {}),
           "the W=2 leaf variant starts with no layout")
+    equal(stored(db, "nets", "leaf", DEFAULT_LEAF), {"a": None, "b": None},
+          "the default leaf net rows start empty")
+    equal(stored(db, "nets", "leaf", WIDE_LEAF), {"a": None, "b": None},
+          "the W=2 leaf net rows start empty")
+    equal(stored(db, "nets", "leaf", NARROW_LEAF), {"a": None, "b": None},
+          "the W=4 leaf net rows start empty")
 
-    def collapsed(name):
-        values = [value for value in (stored(db, "nets", "leaf", parameters)[name]
-                                      for parameters in (DEFAULT_LEAF, WIDE_LEAF, NARROW_LEAF))
-                  if value is not None]
-        return max(values, key=lambda value: json.dumps(value)) if values else None
+    def variant_layouts(table="nets"):
+        """{parameter text: {net name: layout}} for every published leaf variant."""
+        return {parameters_json(parameters): stored(db, table, "leaf", parameters)
+                for parameters in (DEFAULT_LEAF, WIDE_LEAF, NARROW_LEAF)}
 
-    # Written through the W=4 variant, read back through the W=4 variant.
+    # Written through the W=4 variant, read back through the W=4 variant only.
     put_ok(port, url("leaf", NARROW_LEAF, "/layout"), {"nets": {"a": {"points": [[1, 1]]}}})
     equal(layouts(port, "leaf", NARROW_LEAF)[1].get("a"), {"points": [[1, 1]]},
           "a W=4 net layout reads back in the W=4 variant")
     equal(stored(db, "nets", "leaf", NARROW_LEAF)["a"], {"points": [[1, 1]]},
           "the W=4 net row carries the layout")
-    require(all(stored(db, "nets", "leaf", parameters)["a"] is None
-                for parameters in (DEFAULT_LEAF, WIDE_LEAF)),
-            "only the named variant row received the layout")
-    equal(layouts(port, "leaf", DEFAULT_LEAF)[1].get("a"), None,
-          "the default variant reads its own empty row, not the W=4 layout")
+    equal(layouts(port, "leaf", DEFAULT_LEAF)[1], {},
+          "the default variant reads its own empty rows, not the W=4 layout")
+    equal(layouts(port, "leaf", WIDE_LEAF)[1], {},
+          "the W=2 variant reads its own empty rows, not the W=4 layout")
 
     # Written through the default variant, read back through the default variant.
     put_ok(port, url("leaf", suffix="/layout"), {"nets": {"b": {"points": [[2, 2]]}}})
@@ -630,30 +633,54 @@ def check_variants(port, db):
     equal(stored(db, "nets", "leaf", NARROW_LEAF)["b"], None,
           "the W=4 row keeps no layout of its own")
 
-    # An instance layout written and read through the default top variant.
+    # The same net name now holds a different layout in three variants.
+    put_ok(port, url("leaf", WIDE_LEAF, "/layout"), {"nets": {"a": {"points": [[5, 5]]}}})
+    put_ok(port, url("leaf", DEFAULT_LEAF, "/layout"), {"nets": {"a": {"points": [[6, 6]]}}})
+    equal(layouts(port, "leaf", DEFAULT_LEAF)[1]["a"], {"points": [[6, 6]]},
+          "the default variant reads back its own net-a layout")
+    equal(layouts(port, "leaf", NARROW_LEAF)[1]["a"], {"points": [[1, 1]]},
+          "the W=4 variant keeps its own net-a layout")
+    equal(layouts(port, "leaf", WIDE_LEAF)[1]["a"], {"points": [[5, 5]]},
+          "the W=2 variant keeps its own net-a layout")
+    # A variant of another object class stays out of it too: the leaf instance
+    # rows never receive a net write from top, and top keeps its own layout.
     put_ok(port, url("top", suffix="/layout"), {"instances": {"u_narrow": {"x": 9, "y": 9}}})
     equal(layouts(port, "top")[0].get("u_narrow"), {"x": 9, "y": 9},
           "an instance layout written and read through the default top variant")
 
-    # A publish (full reparse) collapses the layouts by name into every variant.
-    post(port, FULL_REPARSE)
-    winner_a = collapsed("a")
-    winner_b = collapsed("b")
-    equal(winner_a, {"points": [[1, 1]]}, "the collapsed layout of net a is the written one")
-    equal(winner_b, {"points": [[2, 2]]}, "the collapsed layout of net b is the written one")
-    for parameters in (DEFAULT_LEAF, WIDE_LEAF, NARROW_LEAF):
-        equal(layouts(port, "leaf", parameters)[1], {"a": winner_a, "b": winner_b},
-              f"the {parameters} variant shows the shared layouts after a reparse")
-    equal(layouts(port, "top")[0].get("u_narrow"), {"x": 9, "y": 9},
-          "an instance layout survives the publish")
+    independent = {
+        parameters_json(DEFAULT_LEAF): {"a": {"points": [[6, 6]]}, "b": {"points": [[2, 2]]}},
+        parameters_json(WIDE_LEAF): {"a": {"points": [[5, 5]]}, "b": None},
+        parameters_json(NARROW_LEAF): {"a": {"points": [[1, 1]]}, "b": None},
+    }
+    equal({f"{parameters}|{name}": layout
+           for parameters, rows in independent.items() for name, layout in rows.items()},
+          {f"{parameters_json(parameters)}|{name}": stored(db, "nets", "leaf", parameters)[name]
+           for parameters in (DEFAULT_LEAF, WIDE_LEAF, NARROW_LEAF)
+           for name in ("a", "b")},
+          "every leaf variant stores its own net layouts")
 
-    # The collapse follows MAX() of the stored JSON text.
+    # A publish (full reparse) rebinds each layout inside its own variant.
+    post(port, FULL_REPARSE)
+    equal(variant_layouts(), independent,
+          "the reparsed leaf variants keep their own net layouts")
+    equal(layouts(port, "leaf", DEFAULT_LEAF)[1], {"a": {"points": [[6, 6]]},
+                                                  "b": {"points": [[2, 2]]}},
+          "the default variant reads its own layouts after a reparse")
+    equal(layouts(port, "leaf", NARROW_LEAF)[1], {"a": {"points": [[1, 1]]}},
+          "the W=4 variant reads its own layout after a reparse")
+    equal(layouts(port, "leaf", WIDE_LEAF)[1], {"a": {"points": [[5, 5]]}},
+          "the W=2 variant reads its own layout after a reparse")
     put_ok(port, url("leaf", DEFAULT_LEAF, "/layout"), {"nets": {"a": {"z": 1}}})
     post(port, FULL_REPARSE)
-    equal(collapsed("a"), {"z": 1},
-          "MAX() picks the textually larger layout after a reparse")
-    equal(layouts(port, "leaf", NARROW_LEAF)[1].get("a"), {"z": 1},
-          "the collapse is visible through the W=4 variant")
+    equal(layouts(port, "leaf", DEFAULT_LEAF)[1]["a"], {"z": 1},
+          "the default variant keeps the layout it was last given")
+    equal(layouts(port, "leaf", WIDE_LEAF)[1]["a"], {"points": [[5, 5]]},
+          "updating the default layout leaves the W=2 layout alone")
+    equal(layouts(port, "leaf", NARROW_LEAF)[1]["a"], {"points": [[1, 1]]},
+          "updating the default layout leaves the W=4 layout alone")
+    equal(layouts(port, "top")[0].get("u_narrow"), {"x": 9, "y": 9},
+          "an instance layout survives the publish")
 
     # A top layout is not shared with a same-named object in another module.
     equal(layouts(port, "leaf")[0], {},

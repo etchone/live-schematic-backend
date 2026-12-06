@@ -164,15 +164,26 @@ def check_graph(port, db, top, leaf, offset=0, instance_layout=None, net_layout=
 
 
 def update_layouts(db, instance_json, net_json):
+    """Write a layout into every variant row of the named top objects.
+
+    Layouts are per parameter variant, so the write names each variant row of
+    the module instead of relying on a single-row subquery.
+    """
     with closing(sqlite3.connect(db)) as conn, conn:
+        variants = [row[0] for row in conn.execute(
+            "SELECT parameters FROM modules WHERE name = 'top' ORDER BY parameters")]
+        require(variants, "top is not published, so it has no layout rows")
         for table, entity, layout in (("instances", "u_named", instance_json),
                                       ("nets", "relay_wire", net_json)):
-            args = (entity, "top")
-            where = "WHERE name = ? AND module_id = (SELECT id FROM modules WHERE name = ?)"
-            cursor = conn.execute(f"UPDATE {table} SET layout_json = ? {where}", (layout, *args))
-            equal(cursor.rowcount, 1, f"{table}.{entity} layout row count")
-            equal(conn.execute(f"SELECT layout_json FROM {table} {where}", args).fetchone(),
-                  (layout,), f"{table}.{entity} stored layout")
+            for parameters in variants:
+                args = (entity, "top", parameters)
+                where = ("WHERE name = ? AND module_id = "
+                         "(SELECT id FROM modules WHERE name = ? AND parameters = ?)")
+                cursor = conn.execute(f"UPDATE {table} SET layout_json = ? {where}",
+                                      (layout, *args))
+                equal(cursor.rowcount, 1, f"{table}.{entity} layout row count of {parameters}")
+                equal(conn.execute(f"SELECT layout_json FROM {table} {where}", args).fetchone(),
+                      (layout,), f"{table}.{entity} stored layout of {parameters}")
 
 
 def snapshot(db):
@@ -186,7 +197,7 @@ def tables(db):
             "SELECT name FROM sqlite_master WHERE type = 'table'")}
 
 
-VERSION_GUARD = "unsupported SQLite schema version: {version} (expected 5); delete the database and restart"
+VERSION_GUARD = "unsupported SQLite schema version: {version} (expected 6); delete the database and restart"
 GUARDED_TABLES = {"source_files", "modules", "instances", "nets", "module_ports",
                   "net_endpoints", "clock_domains", "functional_blocks", "block_accesses",
                   "logic_blocks", "logic_block_members"}
@@ -328,7 +339,7 @@ def test_version_guard(executable):
         (cwd / "guard.sv").write_text(VERSION_GUARD_SOURCE, encoding="utf-8")
         manifest = cwd / "guard.f"
         manifest.write_text("guard.sv\n", encoding="utf-8")
-        for version in (4, 99):
+        for version in (5, 99):
             check_version_guard(executable, cwd, manifest, version)
 
 

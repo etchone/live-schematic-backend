@@ -104,7 +104,10 @@ private:
 };
 
 // One current schema. Development databases are squashed rather than migrated:
-// any user_version other than 0 (new file) or 5 (this schema) is rejected.
+// any user_version other than 0 (new file) or 6 (this schema) is rejected.
+// Version 6 changed the meaning of stored layouts: they are keyed by module
+// variant instead of being shared across a module's parameter variants, so an
+// older database's layouts cannot be attributed and must be rebuilt.
 // Logic blocks and their attribution are authored through REST only. The
 // module variant is the owning scope; members resolve by public object name.
 // Nesting lives only in logic_block_members: a block's parent is the single
@@ -185,7 +188,7 @@ CREATE TABLE logic_block_members (
 );
 CREATE UNIQUE INDEX logic_block_parent ON logic_block_members(member_id) WHERE kind = 'logic_block';
 CREATE INDEX logic_block_members_member ON logic_block_members(kind, member_id);
-PRAGMA user_version = 5;
+PRAGMA user_version = 6;
 )sql";
 
 std::string utf8(const std::filesystem::path& path) {
@@ -299,28 +302,30 @@ void Storage::publish(const std::vector<SourceSnapshot>& sources, const std::vec
         if (!version_row.next()) throw std::runtime_error("SQLite schema version unavailable");
         version = version_row.number(0);
     }
-    // A new file has version 0 and gets the current schema; version 5 already
+    // A new file has version 0 and gets the current schema; version 6 already
     // has it. Anything else is an old or foreign database: refuse before the
     // first write so the transaction rolls back and the file is untouched.
-    if (version != 0 && version != 5) {
+    if (version != 0 && version != 6) {
         throw std::runtime_error("unsupported SQLite schema version: " + std::to_string(version) +
-                                 " (expected 5); delete the database and restart");
+                                 " (expected 6); delete the database and restart");
     }
     if (version == 0) sql(db, schema);
 
-    // Module and local object names are the layout identity across startup imports.
-    // Parameter variants share a name, and one module-level layout wins.
+    // A layout belongs to one module variant, so its identity across startup
+    // imports is (module name, parameter mapping, local object name). The
+    // parameter mapping is the canonical json(module.parameters).dump() text
+    // that insert_module stores, matching how logic blocks are rebound.
     sql(db, R"sql(
 CREATE TEMP TABLE instance_layout AS
-    SELECT m.name AS module, i.name AS name, MAX(i.layout_json) AS layout_json
-    FROM instances i JOIN modules m ON m.id = i.module_id WHERE i.layout_json IS NOT NULL
-    GROUP BY m.name, i.name;
+    SELECT m.name AS module, m.parameters AS parameters, i.name AS name,
+           i.layout_json AS layout_json
+    FROM instances i JOIN modules m ON m.id = i.module_id WHERE i.layout_json IS NOT NULL;
 CREATE TEMP TABLE net_layout AS
-    SELECT m.name AS module, n.name AS name, MAX(n.layout_json) AS layout_json
-    FROM nets n JOIN modules m ON m.id = n.module_id WHERE n.layout_json IS NOT NULL
-    GROUP BY m.name, n.name;
-CREATE UNIQUE INDEX instance_layout_key ON instance_layout(module, name);
-CREATE UNIQUE INDEX net_layout_key ON net_layout(module, name);
+    SELECT m.name AS module, m.parameters AS parameters, n.name AS name,
+           n.layout_json AS layout_json
+    FROM nets n JOIN modules m ON m.id = n.module_id WHERE n.layout_json IS NOT NULL;
+CREATE UNIQUE INDEX instance_layout_key ON instance_layout(module, parameters, name);
+CREATE UNIQUE INDEX net_layout_key ON net_layout(module, parameters, name);
 )sql");
     // Logic blocks are authored through REST only, so the analysis never
     // produces them. Capture them by module variant and public name before the
@@ -348,15 +353,20 @@ CREATE TEMP TABLE logic_member_saved AS
     Statement insert_module(db, R"sql(
 INSERT INTO modules(name,parameters,is_default,file_id,start_line,end_line) VALUES(?1,?2,?3,?4,?5,?6)
 )sql");
+    // ?9 is the owning module name and ?10 its parameter mapping. ?5 is the
+    // instance's target_parameters, which names the variant of the referenced
+    // module and must not be used to look up the owning variant's layout.
     Statement insert_instance(db, R"sql(
 INSERT INTO instances(module_id,name,kind,target_module_name,target_module_id,target_parameters,
                       file_id,start_line,end_line,layout_json)
 VALUES(?1,?2,?3,NULLIF(?4,''),(SELECT id FROM modules WHERE name = ?4 AND parameters = ?5),?5,?6,?7,?8,
-       (SELECT layout_json FROM instance_layout WHERE module = ?9 AND name = ?2))
+       (SELECT layout_json FROM instance_layout
+        WHERE module = ?9 AND parameters = ?10 AND name = ?2))
 )sql");
     Statement insert_net(db, R"sql(
 INSERT INTO nets(module_id,name,data_type,layout_json,bit_width)
-VALUES(?1,?2,?3,(SELECT layout_json FROM net_layout WHERE module = ?4 AND name = ?2),NULLIF(?5,0))
+VALUES(?1,?2,?3,(SELECT layout_json FROM net_layout
+                 WHERE module = ?4 AND parameters = ?5 AND name = ?2),NULLIF(?6,0))
 )sql");
     Statement insert_port(db, R"sql(
 INSERT INTO module_ports(module_id,name,direction,net_id)
@@ -384,17 +394,19 @@ VALUES(?1,?2,?3,?4,?5,?6,NULLIF(?7,''))
                                                 file_ids.at(utf8(loc.file)), loc.start_line, loc.end_line));
     }
     for (const auto& module : modules) {
-        const auto id = module_ids.at(std::pair(module.name, json(module.parameters).dump()));
+        const auto parameters = json(module.parameters).dump();
+        const auto id = module_ids.at(std::pair(module.name, parameters));
         std::map<std::string, Id> instances, nets;
         for (const auto& instance : module.instances) {
             const auto& loc = instance.source;
             const auto kind = instance.target.empty() ? "block" : "module";
             instances.emplace(instance.name, insert_instance.insert(
                 id, instance.name, kind, instance.target, json(instance.parameters).dump(),
-                file_ids.at(utf8(loc.file)), loc.start_line, loc.end_line, module.name));
+                file_ids.at(utf8(loc.file)), loc.start_line, loc.end_line, module.name, parameters));
         }
         for (const auto& net : module.nets) {
-            nets.emplace(net.name, insert_net.insert(id, net.name, net.data_type, module.name, net.bit_width));
+            nets.emplace(net.name, insert_net.insert(id, net.name, net.data_type, module.name, parameters,
+                                                      net.bit_width));
         }
         for (const auto& port : module.ports) insert_port.insert(id, port.name, port.direction);
         for (const auto& endpoint : module.endpoints) {
