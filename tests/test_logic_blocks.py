@@ -26,16 +26,13 @@ from urllib.parse import urlencode
 
 from test_reparse import advance_mtime, file_body, post
 from test_signal_analysis import expect_version
-from test_startup_query import equal, expect_startup_failure, get, named, require, service, snapshot
+from test_startup_query import equal, get, named, require, service, snapshot
 
 
-FIXTURES = Path(__file__).resolve().parent / "fixtures"
 GRAPH = "/api/modules/"
 BLOCKS = "/logic-blocks"
 FILE_REPARSE = "/api/reparse/file"
 FULL_REPARSE = "/api/reparse"
-INSTANCE_LAYOUT = {"x": 17, "y": 29}
-NET_LAYOUT = {"points": [[1, 2], [3, 4]]}
 BLOCK_FIELDS = {"id", "name", "parent_id", "layout", "members"}
 MEMBER_KINDS = {"instance", "block", "logic_block"}
 ZERO_ORPHANS = {"member_rows": 0, "instances": 0, "blocks": 0, "logic_blocks": 0}
@@ -992,74 +989,6 @@ def test_reparse(executable):
         require(db.is_file(), "reparse logic-block calls did not create the database")
 
 
-def make_v4(db):
-    with closing(sqlite3.connect(db)) as conn, conn:
-        conn.executescript((FIXTURES / "logic_schema_v4.sql").read_text(encoding="utf-8"))
-
-
-def check_migrated_signals(port, db):
-    expect_version(db, 5)
-    graph = get(port, GRAPH + "signals")
-    equal(named(graph["instances"], "signals instances")["u_sink"]["layout"],
-          INSTANCE_LAYOUT, "v4 instance layout after the migration")
-    equal(named(graph["nets"], "signals nets")["a"]["layout"], NET_LAYOUT,
-          "v4 net layout after the migration")
-    equal(block_list(port, "signals"), [], "upgraded database has no logic blocks")
-    with closing(sqlite3.connect(db.as_uri() + "?mode=ro", uri=True)) as conn:
-        tables = {row[0] for row in conn.execute(
-            "SELECT name FROM sqlite_master WHERE type = 'table'")}
-        require({"logic_blocks", "logic_block_members"} <= tables,
-                f"migration did not create the logic-block tables: {sorted(tables)!r}")
-
-
-def test_migration(executable):
-    with tempfile.TemporaryDirectory(prefix="live-schematic-logic-migration-") as directory:
-        cwd = Path(directory).resolve()
-        source = cwd / "signals.sv"
-        source.write_text((FIXTURES / "signal_flow.sv").read_text(encoding="utf-8"),
-                          encoding="utf-8")
-        manifest = cwd / "signals.f"
-        manifest.write_text("signals.sv\n", encoding="utf-8")
-
-        baseline = source_state([source, manifest])
-        upgraded = cwd / "v4.db"
-        make_v4(upgraded)
-        expect_version(upgraded, 4)
-        with service(executable, cwd, manifest, upgraded) as port:
-            check_migrated_signals(port, upgraded)
-        require(upgraded.is_file(), "the v4 database was not upgraded")
-        check_sources_unchanged(baseline, "the v4 migration")
-
-        # The v4 -> v5 migration shares the publish transaction: a write failure
-        # must roll the schema back to v4 and keep the layouts.
-        rollback = cwd / "rollback.db"
-        make_v4(rollback)
-        with closing(sqlite3.connect(rollback)) as conn, conn:
-            conn.execute("""
-                CREATE TRIGGER fail_logic_import BEFORE INSERT ON nets
-                BEGIN
-                    SELECT RAISE(ABORT, 'fixture logic migration failure');
-                END
-            """)
-        original = snapshot(rollback)
-        expect_startup_failure(executable, cwd, manifest, rollback, "v4 import failure",
-                               diagnostic="fixture logic migration failure")
-        equal(snapshot(rollback), original, "failed v4 import rolls back the migration")
-        expect_version(rollback, 4)
-        with closing(sqlite3.connect(rollback.as_uri() + "?mode=ro", uri=True)) as conn:
-            tables = {row[0] for row in conn.execute(
-                "SELECT name FROM sqlite_master WHERE type = 'table'")}
-            require("logic_blocks" not in tables,
-                    "a failed migration must not leave logic_blocks behind")
-            require("logic_block_members" not in tables,
-                    "a failed migration must not leave logic_block_members behind")
-        with closing(sqlite3.connect(rollback)) as conn, conn:
-            conn.execute("DROP TRIGGER fail_logic_import")
-        with service(executable, cwd, manifest, rollback) as port:
-            check_migrated_signals(port, rollback)
-        require(rollback.is_file(), "the rolled-back database was not upgraded")
-
-
 def main():
     parser = argparse.ArgumentParser()
     parser.add_argument("--executable", required=True, type=Path)
@@ -1067,7 +996,6 @@ def main():
     test_api(executable)
     test_variants(executable)
     test_reparse(executable)
-    test_migration(executable)
     print("backend logic-block acceptance tests passed")
 
 

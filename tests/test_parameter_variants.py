@@ -1,5 +1,5 @@
 #!/usr/bin/env python3
-"""Exercise published parameter variants, variant queries, and SQLite v4."""
+"""Exercise published parameter variants, variant queries, and layout retention."""
 from __future__ import annotations
 
 import argparse
@@ -16,7 +16,6 @@ from test_signal_analysis import expect_version
 from test_startup_query import equal, get, named, require, service, snapshot
 
 
-FIXTURES = Path(__file__).resolve().parent / "fixtures"
 LEAF = """module leaf #(
     parameter int W = 8,
     parameter int D = W * 2,
@@ -352,38 +351,11 @@ def test_parameter_variants(executable):
         require(db.is_file(), "variant queries did not create the database")
 
 
-def test_migration(executable):
-    with tempfile.TemporaryDirectory(prefix="live-schematic-variants-migration-") as directory:
-        cwd = Path(directory).resolve()
-        source = cwd / "signals.sv"
-        source.write_text((FIXTURES / "signal_flow.sv").read_text(encoding="utf-8"),
-                          encoding="utf-8")
-        manifest = cwd / "signals.f"
-        manifest.write_text("signals.sv\n", encoding="utf-8")
-        db = cwd / "legacy.db"
-        with closing(sqlite3.connect(db)) as conn, conn:
-            conn.executescript((FIXTURES / "signal_schema_v1.sql").read_text(encoding="utf-8"))
-        with service(executable, cwd, manifest, db) as port:
-            check_schema(db)
-            graph = get(port, "/api/modules/signals")
-            equal(graph["parameters"], {}, "migrated parameterless module")
-            equal(named(graph["instances"], "signals instances")["u_sink"]["layout"],
-                  {"x": 17, "y": 29}, "v1 instance layout after migration")
-            equal(named(graph["nets"], "signals nets")["a"]["layout"],
-                  {"points": [[1, 2], [3, 4]]}, "v1 net layout after migration")
-            equal(variants(db, "signals"), ({"{}"}, ["{}"]),
-                  "migrated module has one default parameterless variant")
-            equal(instance_target(db, "signals", "u_sink"), ("{}", "sink", "{}"),
-                  "migrated instance target parameters")
-        check_schema(db)
-
-
 def main():
     parser = argparse.ArgumentParser()
     parser.add_argument("--executable", required=True, type=Path)
     executable = parser.parse_args().executable.resolve()
     test_parameter_variants(executable)
-    test_migration(executable)
     print("backend parameter variant tests passed")
 
 

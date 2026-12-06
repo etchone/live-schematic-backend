@@ -180,6 +180,47 @@ def snapshot(db):
         return conn.execute("PRAGMA user_version").fetchone(), tuple(conn.iterdump())
 
 
+def tables(db):
+    with closing(sqlite3.connect(db.as_uri() + "?mode=ro", uri=True)) as conn:
+        return {row[0] for row in conn.execute(
+            "SELECT name FROM sqlite_master WHERE type = 'table'")}
+
+
+VERSION_GUARD = "unsupported SQLite schema version: {version} (expected 5); delete the database and restart"
+GUARDED_TABLES = {"source_files", "modules", "instances", "nets", "module_ports",
+                  "net_endpoints", "clock_domains", "functional_blocks", "block_accesses",
+                  "logic_blocks", "logic_block_members"}
+
+
+def check_version_guard(executable, cwd, manifest, version):
+    """A database at any other schema version is rejected without being touched."""
+    db = cwd / f"version-{version}.db"
+    with closing(sqlite3.connect(db)) as conn, conn:
+        conn.executescript("""
+            CREATE TABLE marker(id INTEGER PRIMARY KEY, label TEXT NOT NULL);
+            INSERT INTO marker(id, label) VALUES (1, 'preserve me');
+        """)
+        conn.execute(f"PRAGMA user_version = {version}")
+    original = snapshot(db)
+    original_tables = tables(db)
+    equal(original[0], (version,), f"version-{version} fixture user_version")
+    require("marker" in original_tables, f"version-{version} fixture marker table")
+    expect_startup_failure(executable, cwd, manifest, db, f"schema version {version}",
+                           diagnostic=VERSION_GUARD.format(version=version))
+    equal(snapshot(db), original,
+          f"schema version {version} rejection preserves the database dump and user_version")
+    equal(snapshot(db)[0], (version,), f"schema version {version} rejection keeps user_version")
+    rejected_tables = tables(db)
+    equal(rejected_tables, original_tables,
+          f"schema version {version} rejection adds no tables")
+    require(not (GUARDED_TABLES & rejected_tables),
+            f"schema version {version} rejection created schema tables: "
+            f"{sorted(GUARDED_TABLES & rejected_tables)!r}")
+    with closing(sqlite3.connect(db.as_uri() + "?mode=ro", uri=True)) as conn:
+        equal(conn.execute("SELECT id,label FROM marker").fetchall(), [(1, "preserve me")],
+              f"schema version {version} rejection preserves the marker row")
+
+
 def expect_startup_failure(executable, cwd, manifest, db, context, diagnostic=None):
     result = subprocess.run(command(executable, manifest, db), cwd=cwd, capture_output=True,
                             text=True, encoding="utf-8", errors="replace", timeout=5)
@@ -275,10 +316,28 @@ def test_startup_query(executable):
             check_graph(port, db, top, leaf, offset=1)
 
 
+VERSION_GUARD_SOURCE = """module guard(input logic din, output logic dout);
+    assign dout = din;
+endmodule
+"""
+
+
+def test_version_guard(executable):
+    with tempfile.TemporaryDirectory(prefix="live-schematic-version-guard-") as directory:
+        cwd = Path(directory).resolve()
+        (cwd / "guard.sv").write_text(VERSION_GUARD_SOURCE, encoding="utf-8")
+        manifest = cwd / "guard.f"
+        manifest.write_text("guard.sv\n", encoding="utf-8")
+        for version in (4, 99):
+            check_version_guard(executable, cwd, manifest, version)
+
+
 def main():
     parser = argparse.ArgumentParser()
     parser.add_argument("--executable", required=True, type=Path)
-    test_startup_query(parser.parse_args().executable.resolve())
+    executable = parser.parse_args().executable.resolve()
+    test_startup_query(executable)
+    test_version_guard(executable)
     print("backend startup and query tests passed")
 
 

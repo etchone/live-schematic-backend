@@ -1,11 +1,12 @@
 #!/usr/bin/env python3
-"""Exercise signal analysis, the graph API, and SQLite schema migration."""
+"""Exercise signal analysis, the graph API, and transactional publish rollback."""
 from __future__ import annotations
 
 import argparse
 from collections import Counter
 from contextlib import closing
 from pathlib import Path
+import json
 import sqlite3
 import tempfile
 
@@ -108,7 +109,7 @@ def check_blocks(graph, db, source, nets, domains, offset):
     equal(seen, set(BLOCKS), "functional block source lines")
 
 
-def check_graph(port, db, source, offset=0, migrated=False):
+def check_graph(port, db, source, offset=0, layouts=False):
     graph = get(port, MODULE_URL)
     equal(graph["name"], "signals", "signals module name")
     check_source(graph["source"], db, source, 4 + offset, 39 + offset, "signals module")
@@ -122,11 +123,11 @@ def check_graph(port, db, source, offset=0, migrated=False):
     equal(instance["target"], "sink", "sink target module")
     check_source(instance["source"], db, source, 9 + offset, 9 + offset, "sink instance")
     equal(get(port, MODULE_URL + "/instances/u_sink/source"), instance["source"], "instance source query")
-    equal(instance["layout"], INSTANCE_LAYOUT if migrated else None, "instance layout")
+    equal(instance["layout"], INSTANCE_LAYOUT if layouts else None, "instance layout")
     nets = by_name(graph["nets"], "nets")
     net = nets["a"]
     equal(net["data_type"], "wire", "output net type")
-    equal(net["layout"], NET_LAYOUT if migrated else None, "net layout")
+    equal(net["layout"], NET_LAYOUT if layouts else None, "net layout")
     endpoints = objects(net["endpoints"], "a endpoints")
     equal([(row["instance"], row["port"], row["role"]) for row in endpoints],
           [("u_sink", "d", "consumer")], "a instance endpoint")
@@ -139,6 +140,18 @@ def expect_version(db, version):
         equal(conn.execute("PRAGMA foreign_key_check").fetchall(), [], "SQLite foreign keys")
 
 
+def write_layouts(db):
+    """Give the instance and net layouts in the committed v5 database."""
+    with closing(sqlite3.connect(db)) as conn, conn:
+        for table, entity, layout in (("instances", "u_sink", json.dumps(INSTANCE_LAYOUT)),
+                                      ("nets", "a", json.dumps(NET_LAYOUT))):
+            where = "WHERE name = ? AND module_id = (SELECT id FROM modules WHERE name = ?)"
+            cursor = conn.execute(f"UPDATE {table} SET layout_json = ? {where}", (layout, entity, "signals"))
+            equal(cursor.rowcount, 1, f"{table}.{entity} layout row count")
+            equal(conn.execute(f"SELECT layout_json FROM {table} {where}", (entity, "signals")).fetchone(),
+                  (layout,), f"{table}.{entity} stored layout")
+
+
 def test_signals(executable):
     with tempfile.TemporaryDirectory(prefix="live-schematic-signals-") as directory:
         cwd = Path(directory).resolve()
@@ -147,53 +160,51 @@ def test_signals(executable):
         source.write_text(fixture, encoding="utf-8")
         manifest = cwd / "signals.f"
         manifest.write_text("signals.sv\n", encoding="utf-8")
-        fresh = cwd / "fresh.db"
-        with service(executable, cwd, manifest, fresh) as port:
-            check_graph(port, fresh, source)
-            expect_version(fresh, 5)
+        database = cwd / "signals.db"
+        with service(executable, cwd, manifest, database) as port:
+            check_graph(port, database, source)
+            expect_version(database, 5)
 
-        legacy = cwd / "legacy.db"
-        with closing(sqlite3.connect(legacy)) as conn, conn:
-            conn.executescript((FIXTURES / "signal_schema_v1.sql").read_text(encoding="utf-8"))
-            # The v1 -> v5 migration rebuilds the modules table and adds the logic-block
-            # tables but preserves nets, so the injected failure still fires during publish.
+        # Layouts live in the committed v5 schema. A publish write failure must
+        # leave that schema, its version, and the layouts exactly as they were.
+        write_layouts(database)
+        with closing(sqlite3.connect(database)) as conn, conn:
             conn.execute("""
-                CREATE TRIGGER fail_migration_import BEFORE INSERT ON nets
+                CREATE TRIGGER fail_publish BEFORE INSERT ON nets
                 BEGIN
-                    SELECT RAISE(ABORT, 'fixture migration write failure');
+                    SELECT RAISE(ABORT, 'fixture publish write failure');
                 END
             """)
-        expect_version(legacy, 1)
-        original = snapshot(legacy)
-        expect_startup_failure(executable, cwd, manifest, legacy, "v1 import failure",
-                               diagnostic="fixture migration write failure")
-        equal(snapshot(legacy), original, "failed import rolls back v1 schema and layout")
-        expect_version(legacy, 1)
-        with closing(sqlite3.connect(legacy)) as conn, conn:
-            conn.execute("DROP TRIGGER fail_migration_import")
-        with service(executable, cwd, manifest, legacy) as port:
-            check_graph(port, legacy, source, migrated=True)
-            expect_version(legacy, 5)
+        committed = snapshot(database)
+        expect_startup_failure(executable, cwd, manifest, database, "publish write failure",
+                               diagnostic="fixture publish write failure")
+        equal(snapshot(database), committed, "failed publish preserves the v5 schema and layouts")
+        expect_version(database, 5)
+        with closing(sqlite3.connect(database)) as conn, conn:
+            conn.execute("DROP TRIGGER fail_publish")
+        with service(executable, cwd, manifest, database) as port:
+            check_graph(port, database, source, layouts=True)
+            expect_version(database, 5)
 
-        shifted = "// Shift source ranges before reopening the migrated database.\n" + fixture
+        shifted = "// Shift source ranges on the next import.\n" + fixture
         source.write_text(shifted, encoding="utf-8")
-        with service(executable, cwd, manifest, legacy) as port:
-            check_graph(port, legacy, source, offset=1, migrated=True)
-            expect_version(legacy, 5)
-        baseline = snapshot(legacy)
+        with service(executable, cwd, manifest, database) as port:
+            check_graph(port, database, source, offset=1, layouts=True)
+            expect_version(database, 5)
+        baseline = snapshot(database)
         invalid = shifted.replace("assign a = b & c;", "assign a = ;", 1)
         require(invalid != shifted, "malformed syntax fixture must replace the original assign")
         source.write_text(invalid, encoding="utf-8")
-        expect_startup_failure(executable, cwd, manifest, legacy, "missing assignment expression",
+        expect_startup_failure(executable, cwd, manifest, database, "missing assignment expression",
                                diagnostic=f"{source}:12:")
-        equal(snapshot(legacy), baseline, "malformed syntax preserves the last committed graph")
+        equal(snapshot(database), baseline, "malformed syntax preserves the last committed graph")
 
 
 def main():
     parser = argparse.ArgumentParser()
     parser.add_argument("--executable", required=True, type=Path)
     test_signals(parser.parse_args().executable.resolve())
-    print("backend signal and schema migration tests passed")
+    print("backend signal analysis tests passed")
 
 
 if __name__ == "__main__":

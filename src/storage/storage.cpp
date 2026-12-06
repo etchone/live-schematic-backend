@@ -103,27 +103,39 @@ private:
     sqlite3_stmt* stmt_ = nullptr;
 };
 
+// One current schema. Development databases are squashed rather than migrated:
+// any user_version other than 0 (new file) or 5 (this schema) is rejected.
+// Logic blocks and their attribution are authored through REST only. The
+// module variant is the owning scope; members resolve by public object name.
+// Nesting lives only in logic_block_members: a block's parent is the single
+// kind='logic_block' row that names it, so there is no second copy to diverge.
 constexpr auto schema = R"sql(
 CREATE TABLE source_files (
     id INTEGER PRIMARY KEY, path TEXT NOT NULL UNIQUE, mtime INTEGER NOT NULL,
     revision_kind TEXT, revision_id TEXT
 );
 CREATE TABLE modules (
-    id INTEGER PRIMARY KEY, name TEXT NOT NULL UNIQUE,
+    id INTEGER PRIMARY KEY, name TEXT NOT NULL, parameters TEXT NOT NULL,
+    is_default INTEGER NOT NULL CHECK (is_default IN (0, 1)),
     file_id INTEGER NOT NULL REFERENCES source_files(id) ON DELETE CASCADE,
-    start_line INTEGER NOT NULL, end_line INTEGER NOT NULL
+    start_line INTEGER NOT NULL, end_line INTEGER NOT NULL,
+    UNIQUE(name, parameters)
 );
+CREATE UNIQUE INDEX modules_default ON modules(name) WHERE is_default = 1;
 CREATE TABLE instances (
     id INTEGER PRIMARY KEY, module_id INTEGER NOT NULL REFERENCES modules(id) ON DELETE CASCADE,
     name TEXT NOT NULL, kind TEXT NOT NULL, parent_instance_id INTEGER REFERENCES instances(id),
     target_module_name TEXT, target_module_id INTEGER REFERENCES modules(id) ON DELETE SET NULL,
     file_id INTEGER NOT NULL REFERENCES source_files(id) ON DELETE CASCADE,
     start_line INTEGER NOT NULL, end_line INTEGER NOT NULL, layout_json TEXT,
+    target_parameters TEXT NOT NULL DEFAULT '{}',
     UNIQUE(module_id, name)
 );
+CREATE INDEX instances_target ON instances(target_module_name);
 CREATE TABLE nets (
     id INTEGER PRIMARY KEY, module_id INTEGER NOT NULL REFERENCES modules(id) ON DELETE CASCADE,
     name TEXT NOT NULL, data_type TEXT NOT NULL, layout_json TEXT,
+    bit_width INTEGER CHECK (bit_width IS NULL OR (typeof(bit_width) = 'integer' AND bit_width > 0)),
     UNIQUE(module_id, name)
 );
 CREATE TABLE module_ports (
@@ -136,13 +148,8 @@ CREATE TABLE net_endpoints (
     instance_id INTEGER NOT NULL REFERENCES instances(id) ON DELETE CASCADE,
     port_name TEXT NOT NULL, role TEXT NOT NULL
 );
-CREATE INDEX instances_target ON instances(target_module_name);
 CREATE INDEX endpoints_net ON net_endpoints(net_id);
 CREATE INDEX endpoints_instance ON net_endpoints(instance_id);
-PRAGMA user_version = 1;
-)sql";
-
-constexpr auto schema_v2 = R"sql(
 CREATE TABLE clock_domains (
     id TEXT NOT NULL, module_id INTEGER NOT NULL REFERENCES modules(id) ON DELETE CASCADE,
     clock TEXT NOT NULL, edge TEXT NOT NULL, reset TEXT, reset_edge TEXT,
@@ -163,34 +170,6 @@ CREATE TABLE block_accesses (
     PRIMARY KEY(block_id, net_id, role)
 );
 CREATE INDEX block_accesses_net ON block_accesses(net_id);
-PRAGMA user_version = 2;
-)sql";
-
-constexpr auto schema_v3 = R"sql(
-ALTER TABLE nets ADD COLUMN bit_width INTEGER
-    CHECK (bit_width IS NULL OR (typeof(bit_width) = 'integer' AND bit_width > 0));
-PRAGMA user_version = 3;
-)sql";
-
-constexpr auto schema_v4 = R"sql(
-DROP TABLE modules;
-CREATE TABLE modules (
-    id INTEGER PRIMARY KEY, name TEXT NOT NULL, parameters TEXT NOT NULL,
-    is_default INTEGER NOT NULL CHECK (is_default IN (0, 1)),
-    file_id INTEGER NOT NULL REFERENCES source_files(id) ON DELETE CASCADE,
-    start_line INTEGER NOT NULL, end_line INTEGER NOT NULL,
-    UNIQUE(name, parameters)
-);
-CREATE UNIQUE INDEX modules_default ON modules(name) WHERE is_default = 1;
-ALTER TABLE instances ADD COLUMN target_parameters TEXT NOT NULL DEFAULT '{}';
-PRAGMA user_version = 4;
-)sql";
-
-// Logic blocks and their attribution are authored through REST only. The
-// module variant is the owning scope; members resolve by public object name.
-// Nesting lives only in logic_block_members: a block's parent is the single
-// kind='logic_block' row that names it, so there is no second copy to diverge.
-constexpr auto schema_v5 = R"sql(
 CREATE TABLE logic_blocks (
     id INTEGER PRIMARY KEY,
     module_id INTEGER NOT NULL REFERENCES modules(id) ON DELETE CASCADE,
@@ -296,12 +275,14 @@ void Storage::publish(const std::vector<SourceSnapshot>& sources, const std::vec
         if (!version_row.next()) throw std::runtime_error("SQLite schema version unavailable");
         version = version_row.number(0);
     }
-    if (version < 0 || version > 5) {
-        throw std::runtime_error("unsupported SQLite schema version: " + std::to_string(version));
+    // A new file has version 0 and gets the current schema; version 5 already
+    // has it. Anything else is an old or foreign database: refuse before the
+    // first write so the transaction rolls back and the file is untouched.
+    if (version != 0 && version != 5) {
+        throw std::runtime_error("unsupported SQLite schema version: " + std::to_string(version) +
+                                 " (expected 5); delete the database and restart");
     }
     if (version == 0) sql(db, schema);
-    if (version < 2) sql(db, schema_v2);
-    if (version < 3) sql(db, schema_v3);
 
     // Module and local object names are the layout identity across startup imports.
     // Parameter variants share a name, and one module-level layout wins.
@@ -320,8 +301,9 @@ CREATE UNIQUE INDEX net_layout_key ON net_layout(module, name);
     // Logic blocks are authored through REST only, so the analysis never
     // produces them. Capture them by module variant and public name before the
     // analysis rows they may reference are dropped, then rebind by name after
-    // the new rows exist; old row ids are never reused.
-    if (version >= 5) sql(db, R"sql(
+    // the new rows exist; old row ids are never reused. On a new database the
+    // tables exist and are empty.
+    sql(db, R"sql(
 CREATE TEMP TABLE logic_block_saved AS
     SELECT m.name AS module, m.parameters AS parameters, b.name AS name,
            b.layout_json AS layout_json
@@ -338,8 +320,6 @@ CREATE TEMP TABLE logic_member_saved AS
     JOIN modules m ON m.id = b.module_id;
 )sql");
     sql(db, "DELETE FROM source_files");
-    if (version < 4) sql(db, schema_v4);
-    if (version < 5) sql(db, schema_v5);
     Statement insert_file(db, "INSERT INTO source_files(path,mtime) VALUES(?1,?2)");
     Statement insert_module(db, R"sql(
 INSERT INTO modules(name,parameters,is_default,file_id,start_line,end_line) VALUES(?1,?2,?3,?4,?5,?6)
@@ -409,11 +389,10 @@ VALUES(?1,?2,?3,?4,?5,?6,NULLIF(?7,''))
             insert_access.insert(blocks.at(access.block), nets.at(access.net), access.role);
         }
     }
-    if (version >= 5) {
-        // Rebind saved logic blocks onto the new variant rows by (module name,
-        // parameter mapping) and block name. Member rows are the only nesting
-        // record, so rebinding them by name restores the whole tree.
-        sql(db, R"sql(
+    // Rebind saved logic blocks onto the new variant rows by (module name,
+    // parameter mapping) and block name. Member rows are the only nesting
+    // record, so rebinding them by name restores the whole tree.
+    sql(db, R"sql(
 INSERT INTO logic_blocks(module_id,name,layout_json)
 SELECT m.id, s.name, s.layout_json
 FROM logic_block_saved s JOIN modules m ON m.name = s.module AND m.parameters = s.parameters;
@@ -432,7 +411,6 @@ INSERT OR IGNORE INTO logic_block_members(logic_block_id,kind,member_id)
 SELECT owner,kind,member FROM resolved WHERE member IS NOT NULL;
 DROP TABLE logic_block_saved; DROP TABLE logic_member_saved;
 )sql");
-    }
     sql(db, "DROP TABLE instance_layout; DROP TABLE net_layout");
     transaction.commit();
 }
