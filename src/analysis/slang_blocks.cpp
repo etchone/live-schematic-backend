@@ -31,6 +31,7 @@ struct AccessVisitor : ASTVisitor<AccessVisitor, VisitFlags::AllGood> {
     const std::string& block;
     std::vector<BlockAccess>& accesses;
     Symbols reads, writes;
+    std::unordered_set<const SubroutineSymbol*> called;
 
     AccessVisitor(const Names& signals, const ConditionalStatement* reset_guard,
                   const std::string& block, std::vector<BlockAccess>& accesses)
@@ -96,7 +97,8 @@ struct AccessVisitor : ASTVisitor<AccessVisitor, VisitFlags::AllGood> {
             return;
         }
         call.visitExprsNoArgs(*this);
-        const auto formals = std::get<const SubroutineSymbol*>(call.subroutine)->getArguments();
+        const auto* subroutine = std::get<const SubroutineSymbol*>(call.subroutine);
+        const auto formals = subroutine->getArguments();
         const auto actuals = call.arguments();
         for (std::size_t i = 0; i < actuals.size(); ++i) {
             const auto& arg = *actuals[i];
@@ -115,6 +117,9 @@ struct AccessVisitor : ASTVisitor<AccessVisitor, VisitFlags::AllGood> {
             }
             arg.visit(*this);
         }
+        // Calls carry the body's module net accesses into this block once; the
+        // set also breaks mutual recursion between functions and tasks.
+        if (called.insert(subroutine).second) subroutine->getBody().visit(*this);
     }
 
     void handle(const ConditionalStatement& stmt) {
