@@ -8,6 +8,7 @@
 #include <slang/ast/symbols/BlockSymbols.h>
 #include <slang/ast/symbols/CompilationUnitSymbols.h>
 #include <slang/ast/symbols/InstanceSymbols.h>
+#include <slang/ast/symbols/ParameterSymbols.h>
 #include <slang/ast/symbols/PortSymbols.h>
 #include <slang/ast/symbols/VariableSymbols.h>
 #include <slang/ast/types/NetType.h>
@@ -19,8 +20,8 @@
 
 #include <algorithm>
 #include <limits>
+#include <map>
 #include <stdexcept>
-#include <unordered_map>
 #include <unordered_set>
 
 namespace live_schematic {
@@ -59,6 +60,24 @@ std::string direction(ArgumentDirection value) {
 int bit_width(const Type& type) {
     const auto width = type.isIntegral() ? type.getBitWidth() : 0;
     return width <= static_cast<unsigned>(std::numeric_limits<int>::max()) ? static_cast<int>(width) : 0;
+}
+
+// Non-local parameter values exactly as Slang formats them after elaboration.
+std::map<std::string, std::string> parameter_map(const InstanceBodySymbol& body, bool* is_default = nullptr) {
+    std::map<std::string, std::string> result;
+    for (const auto* parameter : body.getParameters()) {
+        if (parameter->isLocalParam()) continue;
+        const auto& symbol = parameter->symbol;
+        const auto is_type = symbol.kind == SymbolKind::TypeParameter;
+        result.emplace(std::string(symbol.name), is_type
+            ? symbol.as<TypeParameterSymbol>().targetType.getType().toString()
+            : symbol.as<ParameterSymbol>().getValue().toString());
+        if (is_default && (is_type ? symbol.as<TypeParameterSymbol>().isOverridden()
+                                   : symbol.as<ParameterSymbol>().isOverridden())) {
+            *is_default = false;
+        }
+    }
+    return result;
 }
 
 Net net(const ValueSymbol& symbol) {
@@ -151,6 +170,7 @@ Module build_module(const InstanceBodySymbol& body, const slang::SourceManager& 
     const auto& def = body.getDefinition();
     Module module;
     module.name = def.name;
+    module.parameters = parameter_map(body);
     module.source = source_range(def.getSyntax()->sourceRange(), sources);
     std::unordered_set<std::string_view> nets;
     for (const auto& symbol : body.members()) {
@@ -171,13 +191,13 @@ Module build_module(const InstanceBodySymbol& body, const slang::SourceManager& 
         if (symbol.kind == SymbolKind::Instance && symbol.as<InstanceSymbol>().isModule()) {
             const auto& child = symbol.as<InstanceSymbol>();
             module.instances.push_back({std::string(child.name), std::string(child.getDefinition().name),
-                                        instance_range(child, sources)});
+                                        instance_range(child, sources), parameter_map(child.body)});
             connect(child, body, module);
         } else if (symbol.kind == SymbolKind::UninstantiatedDef) {
             const auto& child = symbol.as<UninstantiatedDefSymbol>();
             if (!child.isChecker()) {
                 module.instances.push_back({std::string(child.name), std::string(child.definitionName),
-                                            instance_range(child, sources)});
+                                            instance_range(child, sources), {}});
             }
         }
     }
@@ -196,14 +216,30 @@ void check_errors(const slang::Diagnostics& diagnostics, const slang::SourceMana
     }
 }
 
-void find_bodies(const Scope& scope, std::unordered_map<std::string_view, const InstanceBodySymbol*>& bodies,
-                 std::unordered_set<const InstanceBodySymbol*>& visited) {
+struct BodyEntry {
+    const InstanceBodySymbol* body = nullptr;
+    bool is_default = false;
+};
+
+using BodyMap = std::map<std::pair<std::string, std::map<std::string, std::string>>, BodyEntry>;
+
+// Bodies with equal parameter values are one published variant. A variant is
+// the default when at least one reachable body uses no parameter overrides.
+void add_body(BodyMap& bodies, const InstanceSymbol& instance) {
+    bool is_default = true;
+    auto parameters = parameter_map(instance.body, &is_default);
+    auto& entry = bodies[{std::string(instance.getDefinition().name), std::move(parameters)}];
+    if (!entry.body) entry.body = &instance.body;
+    entry.is_default = entry.is_default || is_default;
+}
+
+void find_bodies(const Scope& scope, BodyMap& bodies, std::unordered_set<const InstanceBodySymbol*>& visited) {
     for (const auto& symbol : scope.members()) {
         if (symbol.kind == SymbolKind::Instance) {
             const auto& instance = symbol.as<InstanceSymbol>();
+            if (instance.isModule()) add_body(bodies, instance);
             const auto* body = instance.getCanonicalBody();
             if (!body) body = &instance.body;
-            if (instance.isModule()) bodies.try_emplace(instance.getDefinition().name, body);
             if (visited.insert(body).second) find_bodies(*body, bodies, visited);
         } else if (symbol.kind == SymbolKind::GenerateBlock) {
             const auto& block = symbol.as<GenerateBlockSymbol>();
@@ -316,18 +352,17 @@ AnalysisResult analyze_project(const std::vector<SourceSnapshot>& sources,
     for (const auto& tree : trees) compilation.addSyntaxTree(tree);
     check_errors(compilation.getAllDiagnostics(), manager);
 
-    std::unordered_map<std::string_view, const InstanceBodySymbol*> bodies;
+    BodyMap bodies;
     for (const auto* instance : compilation.getRoot().topInstances) {
-        if (instance->isModule()) bodies.emplace(instance->getDefinition().name, &instance->body);
+        if (instance->isModule()) add_body(bodies, *instance);
     }
     std::unordered_set<const InstanceBodySymbol*> visited;
     for (const auto* instance : compilation.getRoot().topInstances) find_bodies(instance->body, bodies, visited);
     std::vector<Module> modules;
-    for (const auto* def : compilation.getDefinitions()) {
-        if (const auto it = bodies.find(def->name); it != bodies.end()) {
-            modules.push_back(build_module(*it->second, manager));
-            bodies.erase(it);
-        }
+    for (const auto& [key, entry] : bodies) {
+        Module module = build_module(*entry.body, manager);
+        module.is_default = entry.is_default;
+        modules.push_back(std::move(module));
     }
     check_errors(compilation.getAllDiagnostics(), manager);
     std::sort(discovered_headers.begin(), discovered_headers.end(),

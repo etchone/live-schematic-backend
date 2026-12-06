@@ -1,6 +1,7 @@
 #pragma once
 
 #include <filesystem>
+#include <map>
 #include <string>
 #include <vector>
 
@@ -16,7 +17,12 @@ struct Net {
     std::string name, data_type;
     int bit_width = 0;  // Zero denotes an unknown bit width.
 };
-struct Instance { std::string name, target; SourceRange source; };
+// parameters is the bound target body's non-local parameter mapping.
+struct Instance {
+    std::string name, target;
+    SourceRange source;
+    std::map<std::string, std::string> parameters;
+};
 struct Endpoint { std::string net, instance, port, role; };
 
 // A block's domain references ClockDomain::id, or is empty for combinational logic.
@@ -31,6 +37,8 @@ struct ClockDomain { std::string id, clock, edge, reset, reset_edge; };
 
 struct Module {
     std::string name;
+    std::map<std::string, std::string> parameters;
+    bool is_default = false;
     SourceRange source;
     std::vector<Port> ports;
     std::vector<Net> nets;

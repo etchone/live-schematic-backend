@@ -4,6 +4,7 @@
 
 #include <exception>
 #include <iostream>
+#include <map>
 #include <pistache/listener.h>
 #include <pistache/router.h>
 #include <stdexcept>
@@ -20,6 +21,30 @@ Rest::Route::Result respond(Http::ResponseWriter& response, Http::Code code, con
     return Rest::Route::Result::Ok;
 }
 
+int hex_digit(char value) {
+    if (value >= '0' && value <= '9') return value - '0';
+    if (value >= 'a' && value <= 'f') return value - 'a' + 10;
+    if (value >= 'A' && value <= 'F') return value - 'A' + 10;
+    return -1;
+}
+
+// Pistache keeps query values raw, so form decoding happens at the route.
+std::string url_decode(const std::string& text) {
+    std::string result;
+    result.reserve(text.size());
+    for (std::size_t i = 0; i < text.size(); ++i) {
+        const auto high = i + 2 < text.size() && text[i] == '%' ? hex_digit(text[i + 1]) : -1;
+        const auto low = high >= 0 ? hex_digit(text[i + 2]) : -1;
+        if (high >= 0 && low >= 0) {
+            result.push_back(static_cast<char>(high * 16 + low));
+            i += 2;
+        } else {
+            result.push_back(text[i] == '+' ? ' ' : text[i]);
+        }
+    }
+    return result;
+}
+
 template <class Query>
 auto get_route(Query query) {
     return [query](const Rest::Request& request, Http::ResponseWriter response) {
@@ -27,6 +52,9 @@ auto get_route(Query query) {
             const auto result = query(request);
             if (result.is_null()) return respond(response, Http::Code::Not_Found, {{"error", "not found"}});
             return respond(response, Http::Code::Ok, result);
+        } catch (const QueryError& error) {
+            std::cerr << error.what() << '\n';
+            return respond(response, Http::Code::Bad_Request, {{"error", error.what()}});
         } catch (const std::exception& error) {
             std::cerr << error.what() << '\n';
             return respond(response, Http::Code::Internal_Server_Error, {{"error", "query failed"}});
@@ -49,7 +77,11 @@ Rest::Route::Result reparse_error(Http::ResponseWriter& response, const std::exc
 void serve(ProjectService& service, std::uint16_t port) {
     Rest::Router router;
     Rest::Routes::Get(router, "/api/modules/:name", get_route([&service](const Rest::Request& request) {
-        return service.module(request.param(":name").as<std::string>());
+        std::map<std::string, std::string> parameters;
+        for (auto it = request.query().parameters_begin(); it != request.query().parameters_end(); ++it) {
+            parameters.emplace(url_decode(it->first), url_decode(it->second));
+        }
+        return service.module(request.param(":name").as<std::string>(), parameters);
     }));
     Rest::Routes::Get(router, "/api/modules/:name/source", get_route([&service](const Rest::Request& request) {
         return service.module_source(request.param(":name").as<std::string>());

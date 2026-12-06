@@ -48,4 +48,9 @@ if(TARGET live-schematic-backend)
         COMMAND ${Python3_EXECUTABLE} ${CMAKE_CURRENT_SOURCE_DIR}/test_preprocess.py
                 --executable $<TARGET_FILE:live-schematic-backend>)
     set_tests_properties(backend_preprocess PROPERTIES TIMEOUT 120)
+    add_test(
+        NAME backend_parameter_variants
+        COMMAND ${Python3_EXECUTABLE} ${CMAKE_CURRENT_SOURCE_DIR}/test_parameter_variants.py
+                --executable $<TARGET_FILE:live-schematic-backend>)
+    set_tests_properties(backend_parameter_variants PROPERTIES TIMEOUT 120)
 endif()

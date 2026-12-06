@@ -113,9 +113,10 @@ void ProjectService::reparse_file(const fs::path& file) {
     headers_ = analysis.headers;
 }
 
-nlohmann::json ProjectService::module(const std::string& name) {
+nlohmann::json ProjectService::module(const std::string& name,
+                                      const std::map<std::string, std::string>& parameters) {
     std::lock_guard lock(mutex_);
-    return storage_->module(name);
+    return storage_->module(name, parameters);
 }
 
 nlohmann::json ProjectService::module_source(const std::string& name) {

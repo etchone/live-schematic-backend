@@ -5,6 +5,7 @@
 #include "storage/storage.hpp"
 
 #include <filesystem>
+#include <map>
 #include <memory>
 #include <mutex>
 #include <stdexcept>
@@ -25,7 +26,8 @@ class ProjectService {
 public:
     ProjectService(std::filesystem::path filelist, std::filesystem::path database);
 
-    nlohmann::json module(const std::string& name);
+    nlohmann::json module(const std::string& name,
+                          const std::map<std::string, std::string>& parameters = {});
     nlohmann::json module_source(const std::string& name);
     nlohmann::json instance_source(const std::string& module, const std::string& instance);
     void reparse();

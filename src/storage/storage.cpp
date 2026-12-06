@@ -1,5 +1,6 @@
 #include "storage/storage.hpp"
 
+#include <algorithm>
 #include <iostream>
 #include <map>
 #include <set>
@@ -158,6 +159,20 @@ ALTER TABLE nets ADD COLUMN bit_width INTEGER
 PRAGMA user_version = 3;
 )sql";
 
+constexpr auto schema_v4 = R"sql(
+DROP TABLE modules;
+CREATE TABLE modules (
+    id INTEGER PRIMARY KEY, name TEXT NOT NULL, parameters TEXT NOT NULL,
+    is_default INTEGER NOT NULL CHECK (is_default IN (0, 1)),
+    file_id INTEGER NOT NULL REFERENCES source_files(id) ON DELETE CASCADE,
+    start_line INTEGER NOT NULL, end_line INTEGER NOT NULL,
+    UNIQUE(name, parameters)
+);
+CREATE UNIQUE INDEX modules_default ON modules(name) WHERE is_default = 1;
+ALTER TABLE instances ADD COLUMN target_parameters TEXT NOT NULL DEFAULT '{}';
+PRAGMA user_version = 4;
+)sql";
+
 std::string utf8(const std::filesystem::path& path) {
     const auto value = path.u8string();
     return {reinterpret_cast<const char*>(value.data()), value.size()};
@@ -180,9 +195,12 @@ std::map<std::string, Id> validate(const std::vector<SourceSnapshot>& sources,
             throw std::runtime_error("invalid source range in " + utf8(range.file));
         }
     };
-    std::set<std::string> module_names;
+    std::set<std::pair<std::string, std::string>> module_variants;
     for (const auto& module : modules) {
-        add_name(module_names, module.name, "project");
+        if (module.name.empty()) throw std::runtime_error("missing module name");
+        if (!module_variants.emplace(module.name, json(module.parameters).dump()).second) {
+            throw std::runtime_error("duplicate module variant: " + module.name);
+        }
         check_source(module.source);
         std::set<std::string> instance_names, net_names, port_names;
         for (const auto& instance : module.instances) {
@@ -215,6 +233,11 @@ json layout(const std::string& text, const std::string& name) {
     return parsed;
 }
 
+json parameter_json(const std::string& text) {
+    auto parsed = json::parse(text, nullptr, false);
+    return parsed.is_object() ? parsed : json::object();
+}
+
 }  // namespace
 
 Storage::Storage(const std::filesystem::path& database) {
@@ -237,7 +260,7 @@ void Storage::publish(const std::vector<SourceSnapshot>& sources, const std::vec
         if (!version_row.next()) throw std::runtime_error("SQLite schema version unavailable");
         version = version_row.number(0);
     }
-    if (version < 0 || version > 3) {
+    if (version < 0 || version > 4) {
         throw std::runtime_error("unsupported SQLite schema version: " + std::to_string(version));
     }
     if (version == 0) sql(db, schema);
@@ -245,23 +268,30 @@ void Storage::publish(const std::vector<SourceSnapshot>& sources, const std::vec
     if (version < 3) sql(db, schema_v3);
 
     // Module and local object names are the layout identity across startup imports.
+    // Parameter variants share a name, and one module-level layout wins.
     sql(db, R"sql(
 CREATE TEMP TABLE instance_layout AS
-    SELECT m.name AS module, i.name, i.layout_json FROM instances i JOIN modules m ON m.id = i.module_id
-    WHERE i.layout_json IS NOT NULL;
+    SELECT m.name AS module, i.name AS name, MAX(i.layout_json) AS layout_json
+    FROM instances i JOIN modules m ON m.id = i.module_id WHERE i.layout_json IS NOT NULL
+    GROUP BY m.name, i.name;
 CREATE TEMP TABLE net_layout AS
-    SELECT m.name AS module, n.name, n.layout_json FROM nets n JOIN modules m ON m.id = n.module_id
-    WHERE n.layout_json IS NOT NULL;
+    SELECT m.name AS module, n.name AS name, MAX(n.layout_json) AS layout_json
+    FROM nets n JOIN modules m ON m.id = n.module_id WHERE n.layout_json IS NOT NULL
+    GROUP BY m.name, n.name;
 CREATE UNIQUE INDEX instance_layout_key ON instance_layout(module, name);
 CREATE UNIQUE INDEX net_layout_key ON net_layout(module, name);
 DELETE FROM source_files;
 )sql");
+    if (version < 4) sql(db, schema_v4);
     Statement insert_file(db, "INSERT INTO source_files(path,mtime) VALUES(?1,?2)");
-    Statement insert_module(db, "INSERT INTO modules(name,file_id,start_line,end_line) VALUES(?1,?2,?3,?4)");
+    Statement insert_module(db, R"sql(
+INSERT INTO modules(name,parameters,is_default,file_id,start_line,end_line) VALUES(?1,?2,?3,?4,?5,?6)
+)sql");
     Statement insert_instance(db, R"sql(
-INSERT INTO instances(module_id,name,kind,target_module_name,target_module_id,file_id,start_line,end_line,layout_json)
-VALUES(?1,?2,?3,NULLIF(?4,''),(SELECT id FROM modules WHERE name = ?4),?5,?6,?7,
-       (SELECT layout_json FROM instance_layout WHERE module = ?8 AND name = ?2))
+INSERT INTO instances(module_id,name,kind,target_module_name,target_module_id,target_parameters,
+                      file_id,start_line,end_line,layout_json)
+VALUES(?1,?2,?3,NULLIF(?4,''),(SELECT id FROM modules WHERE name = ?4 AND parameters = ?5),?5,?6,?7,?8,
+       (SELECT layout_json FROM instance_layout WHERE module = ?9 AND name = ?2))
 )sql");
     Statement insert_net(db, R"sql(
 INSERT INTO nets(module_id,name,data_type,layout_json,bit_width)
@@ -282,20 +312,24 @@ VALUES(?1,?2,?3,?4,?5,?6,NULLIF(?7,''))
 )sql");
     Statement insert_access(db, "INSERT INTO block_accesses(block_id,net_id,role) VALUES(?1,?2,?3)");
 
-    std::map<std::string, Id> file_ids, module_ids;
+    std::map<std::string, Id> file_ids;
+    std::map<std::pair<std::string, std::string>, Id> module_ids;
     for (const auto& [path, mtime] : files) file_ids.emplace(path, insert_file.insert(path, mtime));
     for (const auto& module : modules) {
         const auto& loc = module.source;
-        module_ids.emplace(module.name, insert_module.insert(module.name, file_ids.at(utf8(loc.file)),
-                                                            loc.start_line, loc.end_line));
+        const auto parameters = json(module.parameters).dump();
+        module_ids.emplace(std::pair(module.name, parameters),
+                           insert_module.insert(module.name, parameters, module.is_default ? Id(1) : Id(0),
+                                                file_ids.at(utf8(loc.file)), loc.start_line, loc.end_line));
     }
     for (const auto& module : modules) {
-        const auto id = module_ids.at(module.name);
+        const auto id = module_ids.at(std::pair(module.name, json(module.parameters).dump()));
         std::map<std::string, Id> instances, nets;
         for (const auto& instance : module.instances) {
             const auto& loc = instance.source;
             const auto kind = instance.target.empty() ? "block" : "module";
-            instances.emplace(instance.name, insert_instance.insert(id, instance.name, kind, instance.target,
+            instances.emplace(instance.name, insert_instance.insert(
+                id, instance.name, kind, instance.target, json(instance.parameters).dump(),
                 file_ids.at(utf8(loc.file)), loc.start_line, loc.end_line, module.name));
         }
         for (const auto& net : module.nets) {
@@ -325,7 +359,7 @@ VALUES(?1,?2,?3,?4,?5,?6,NULLIF(?7,''))
 json Storage::module_source(const std::string& name) const {
     Statement query(db_.get(), R"sql(
 SELECT f.path,m.start_line,m.end_line FROM modules m JOIN source_files f ON f.id = m.file_id
-WHERE m.name = ?1
+WHERE m.name = ?1 ORDER BY m.is_default DESC, m.id LIMIT 1
 )sql");
     query.bind(name);
     return query.next() ? range(query) : json(nullptr);
@@ -335,25 +369,81 @@ json Storage::instance_source(const std::string& module, const std::string& inst
     Statement query(db_.get(), R"sql(
 SELECT f.path,i.start_line,i.end_line FROM instances i
 JOIN modules m ON m.id = i.module_id JOIN source_files f ON f.id = i.file_id
-WHERE m.name = ?1 AND i.name = ?2
+WHERE m.name = ?1 AND i.name = ?2 ORDER BY m.is_default DESC, i.id LIMIT 1
 )sql");
     query.bind(module, instance);
     return query.next() ? range(query) : json(nullptr);
 }
 
-json Storage::module(const std::string& name) const {
+json Storage::module(const std::string& name,
+                     const std::map<std::string, std::string>& parameters) const {
+    struct Variant {
+        Id id;
+        std::map<std::string, std::string> values;
+        bool is_default;
+    };
     auto* db = db_.get();
     Transaction read(db, "BEGIN");
-    auto source = module_source(name);
-    if (source.is_null()) return nullptr;
+    std::vector<Variant> variants;
+    {
+        Statement query(db, "SELECT id,parameters,is_default FROM modules WHERE name = ?1 ORDER BY id");
+        query.bind(name);
+        while (query.next()) {
+            const auto stored = parameter_json(query.text(1));
+            std::map<std::string, std::string> values;
+            for (const auto& [key, value] : stored.items()) {
+                if (value.is_string()) values.emplace(key, value.get<std::string>());
+            }
+            variants.push_back({query.number(0), std::move(values), query.number(2) != 0});
+        }
+    }
+    if (variants.empty()) return nullptr;
+    Id id = 0;
+    if (parameters.empty()) {
+        const auto selected = std::ranges::find_if(variants, [](const Variant& variant) {
+            return variant.is_default;
+        });
+        if (selected == variants.end()) return nullptr;
+        id = selected->id;
+    } else {
+        for (const auto& parameter : parameters) {
+            const auto known = std::ranges::any_of(variants, [&](const Variant& variant) {
+                return variant.values.contains(parameter.first);
+            });
+            if (!known) throw QueryError("unknown module parameter: " + parameter.first);
+        }
+        std::size_t matches = 0;
+        for (const auto& variant : variants) {
+            if (std::ranges::all_of(parameters, [&](const auto& parameter) {
+                    const auto value = variant.values.find(parameter.first);
+                    return value != variant.values.end() && value->second == parameter.second;
+                })) {
+                ++matches;
+                id = variant.id;
+            }
+        }
+        if (matches == 0) return nullptr;
+        if (matches > 1) throw QueryError("ambiguous module parameters: " + name);
+    }
+    json source, module_parameters;
+    {
+        Statement query(db, R"sql(
+SELECT f.path,m.start_line,m.end_line,m.parameters FROM modules m
+JOIN source_files f ON f.id = m.file_id WHERE m.id = ?1
+)sql");
+        query.bind(id);
+        if (!query.next()) return nullptr;
+        source = range(query);
+        module_parameters = parameter_json(query.text(3));
+    }
     json ports = json::array(), instances = json::array(), nets = json::array();
     {
         Statement query(db, R"sql(
-SELECT p.name,p.direction,n.bit_width FROM module_ports p JOIN modules m ON m.id = p.module_id
+SELECT p.name,p.direction,n.bit_width FROM module_ports p
 LEFT JOIN nets n ON n.id = p.net_id
-WHERE m.name = ?1 ORDER BY p.rowid
+WHERE p.module_id = ?1 ORDER BY p.rowid
 )sql");
-        query.bind(name);
+        query.bind(id);
         while (query.next()) {
             ports.push_back({{"name", query.text(0)}, {"direction", query.text(1)},
                              {"bit_width", query.nullable_number(2)}});
@@ -361,26 +451,28 @@ WHERE m.name = ?1 ORDER BY p.rowid
     }
     {
         Statement query(db, R"sql(
-SELECT f.path,i.start_line,i.end_line,i.name,i.target_module_name,i.layout_json FROM instances i
-JOIN modules m ON m.id = i.module_id JOIN source_files f ON f.id = i.file_id
-WHERE m.name = ?1 ORDER BY i.id
+SELECT f.path,i.start_line,i.end_line,i.name,i.target_module_name,i.layout_json,i.target_parameters
+FROM instances i JOIN source_files f ON f.id = i.file_id
+WHERE i.module_id = ?1 ORDER BY i.id
 )sql");
-        query.bind(name);
+        query.bind(id);
         while (query.next()) {
-            instances.push_back({{"name", query.text(3)}, {"target", query.text(4)}, {"source", range(query)},
+            instances.push_back({{"name", query.text(3)}, {"target", query.text(4)},
+                                 {"parameters", parameter_json(query.text(6))},
+                                 {"source", range(query)},
                                  {"layout", layout(query.text(5), query.text(3))}});
         }
     }
     {
         Statement query(db, R"sql(
-SELECT n.id,n.name,n.data_type,n.layout_json,n.bit_width FROM nets n JOIN modules m ON m.id = n.module_id
-WHERE m.name = ?1 ORDER BY n.id
+SELECT n.id,n.name,n.data_type,n.layout_json,n.bit_width FROM nets n
+WHERE n.module_id = ?1 ORDER BY n.id
 )sql");
         Statement connections(db, R"sql(
 SELECT i.name,e.port_name,e.role FROM net_endpoints e JOIN instances i ON i.id = e.instance_id
 WHERE e.net_id = ?1 ORDER BY e.id
 )sql");
-        query.bind(name);
+        query.bind(id);
         while (query.next()) {
             json endpoints = json::array();
             connections.bind(query.number(0));
@@ -397,9 +489,9 @@ WHERE e.net_id = ?1 ORDER BY e.id
     {
         Statement query(db, R"sql(
 SELECT d.id,d.clock,d.edge,d.reset,d.reset_edge FROM clock_domains d
-JOIN modules m ON m.id = d.module_id WHERE m.name = ?1 ORDER BY d.rowid
+WHERE d.module_id = ?1 ORDER BY d.rowid
 )sql");
-        query.bind(name);
+        query.bind(id);
         while (query.next()) {
             domains.push_back({{"id", query.text(0)}, {"clock", query.text(1)}, {"edge", query.text(2)},
                                {"reset", query.nullable_text(3)}, {"reset_edge", query.nullable_text(4)}});
@@ -408,14 +500,14 @@ JOIN modules m ON m.id = d.module_id WHERE m.name = ?1 ORDER BY d.rowid
     {
         Statement query(db, R"sql(
 SELECT f.path,b.start_line,b.end_line,b.id,b.name,b.kind,b.domain_id FROM functional_blocks b
-JOIN modules m ON m.id = b.module_id JOIN source_files f ON f.id = b.file_id
-WHERE m.name = ?1 ORDER BY b.id
+JOIN source_files f ON f.id = b.file_id
+WHERE b.module_id = ?1 ORDER BY b.id
 )sql");
         Statement accesses(db, R"sql(
 SELECT n.name,a.role FROM block_accesses a JOIN nets n ON n.id = a.net_id
 WHERE a.block_id = ?1 ORDER BY a.rowid
 )sql");
-        query.bind(name);
+        query.bind(id);
         while (query.next()) {
             json block_accesses = json::array();
             accesses.bind(query.number(3));
@@ -427,8 +519,8 @@ WHERE a.block_id = ?1 ORDER BY a.rowid
         }
     }
     read.commit();
-    return {{"name", name}, {"source", std::move(source)}, {"ports", std::move(ports)},
-            {"instances", std::move(instances)}, {"nets", std::move(nets)},
+    return {{"name", name}, {"parameters", std::move(module_parameters)}, {"source", std::move(source)},
+            {"ports", std::move(ports)}, {"instances", std::move(instances)}, {"nets", std::move(nets)},
             {"blocks", std::move(blocks)}, {"domains", std::move(domains)}};
 }
 
