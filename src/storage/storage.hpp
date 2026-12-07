@@ -59,14 +59,15 @@ public:
     std::filesystem::path published_source_file(const std::string& name) const;
 
     // Records the analysis configuration that produced the library: its include
-    // environment and exact file sets, serialized in their original order and
-    // hashed by the caller. When it differs from the stored one, every recorded
-    // module input is cleared. The graphs may have been computed under other
-    // macros, so their mtimes no longer mean anything; a variant without inputs
-    // is stale and re-analyses on its next request. The module rows themselves
-    // stay, because incremental publishing never prunes the accumulated library
-    // (decision 12) and a rescan is the only thing allowed to remove it.
-    void set_configuration(const std::string& fingerprint);
+    // environment and exact file sets, serialized in their original order by the
+    // caller and compared byte for byte. When it differs from the stored text,
+    // every recorded module input is cleared. The graphs may have been computed
+    // under other macros, so their mtimes no longer mean anything; a variant
+    // without inputs is stale and re-analyses on its next request. The module
+    // rows themselves stay, because incremental publishing never prunes the
+    // accumulated library (decision 12) and a rescan is the only thing allowed
+    // to remove it.
+    void set_configuration(const std::string& configuration);
     nlohmann::json module(const std::string& name,
                           const std::map<std::string, std::string>& parameters = {}) const;
     nlohmann::json module_source(const std::string& name) const;

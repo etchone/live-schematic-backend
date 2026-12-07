@@ -443,12 +443,31 @@ endmodule
         restart(executable, scope, Path("options.f"), scope_db, without_options)
         # The other half of the same rule: an unchanged include environment must
         # not invalidate anything.  This start uses the same v list as the one
-        # above, so the fingerprint matches, every recorded input survives, and
+        # above, so the configuration matches, every recorded input survives, and
         # the request is answered from the library.  Comparing the tables across
         # the requests is what makes that testable rather than assumed.
         inputs_before = query(scope_db, "SELECT module_id, file_id, mtime "
                                         "FROM module_inputs ORDER BY module_id, file_id")
         require(inputs_before, "the unchanged start kept no input records at all")
+        # The configuration behind the library is stored verbatim, not as a
+        # summary.  A digest would still compare equal, but nothing could be read
+        # back from it; these checks fail if anyone reverts to one.
+        columns = {row[1] for row in query(scope_db, "PRAGMA table_info(analysis_config)")}
+        require("configuration" in columns,
+                f"analysis_config must store the configuration text, "
+                f"got columns {sorted(columns)}")
+        stored = query(scope_db, "SELECT configuration FROM analysis_config WHERE id = 1")
+        equal(len(stored), 1, "the analysis records exactly one configuration row")
+        configuration_before = stored[0][0]
+        # A real component of the environment must be readable in it: the source
+        # file the library was built from.  `std::to_string(hash)` is digits and
+        # cannot contain a path, so this cannot pass on a digest.
+        require((scope / "src" / "top.sv").resolve().as_posix() in configuration_before,
+                f"the stored configuration must contain the source path, "
+                f"got {configuration_before!r}")
+        require(not configuration_before.isdigit(),
+                f"the stored configuration must be the environment text, not a digest: "
+                f"{configuration_before!r}")
         with service(executable, scope, Path("options.f"), scope_db) as port:
             first = raw_body(port, "/api/modules/top")
             equal(first[0], 200, f"the unchanged start serves top ({first[1]!r})")
@@ -459,6 +478,11 @@ endmodule
                   "an unchanged include environment keeps every recorded input")
             equal(named(get(port, "/api/modules/top")["ports"], "top ports")["din"]["bit_width"],
                   4, "the unchanged start keeps the current width")
+        # The same configuration across a restart is left byte-identical: it
+        # neither triggers a clear nor gets rewritten with equivalent text.
+        equal(query(scope_db, "SELECT configuration FROM analysis_config WHERE id = 1"),
+              [(configuration_before,)],
+              "an unchanged configuration is stored byte-identically across restarts")
         # The earlier row of the same module variant is replaced, not duplicated.
         equal(scope_db.is_file(), True, "the restarted scope publishes into its database")
         equal([row[0] for row in query(scope_db,

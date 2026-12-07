@@ -419,7 +419,7 @@ def test_manifest(executable):
         require(snapshot(db) != before, "the new manifest entry changed the database")
 
         # The file list loses the source again.  The v list paths are part of the
-        # library's identity, so the changed fingerprint invalidates every
+        # library's identity, so the changed configuration invalidates every
         # recorded input at start-up; the next request for a variant re-analyses
         # it.  Meanwhile decision 12 still holds: no module row is deleted.
         modules_before = query(db, "SELECT name, parameters FROM modules ORDER BY name")

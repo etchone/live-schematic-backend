@@ -121,9 +121,9 @@ private:
 // any user_version other than 0 (new file) or 10 (this schema) is rejected.
 // Version 10 adds module_inputs: the files and mtimes one module variant was
 // computed from, which is what makes a request reparse an expired variant, and
-// analysis_config: the include environment and file sets behind the library. A
-// different configuration clears module_inputs, because those mtimes belong to
-// graphs computed under other macros.
+// analysis_config: the include environment and file sets behind the library,
+// stored as text. A different configuration clears module_inputs, because those
+// mtimes belong to graphs computed under other macros.
 // Version 9 adds module_declarations, the start-up index of which source file
 // declares which module. from_library marks a `-v` file, which is indexed only
 // when a request closure reaches it; headers are never indexed.
@@ -252,12 +252,14 @@ CREATE TABLE module_inputs (
     PRIMARY KEY (module_id, file_id)
 );
 -- The configuration behind the library: include environment and the exact
--- source file sets, in their original order and hashed. A different value
--- clears module_inputs, so every variant re-analyses on its next request; the
--- module rows are kept, because only a rescan may prune the accumulated library.
+-- source file sets, in their original order. It is stored as plain text and
+-- compared byte for byte, never as a digest, so a collision cannot pass another
+-- macro environment off as this one. A different value clears module_inputs, so
+-- every variant re-analyses on its next request; the module rows are kept,
+-- because only a rescan may prune the accumulated library.
 CREATE TABLE analysis_config (
     id INTEGER PRIMARY KEY CHECK (id = 1),
-    fingerprint TEXT NOT NULL
+    configuration TEXT NOT NULL
 );
 -- One opaque canvas document per module variant. Deliberately no foreign key:
 -- a layout must outlive the analysis rows it was drawn from, so it cannot be
@@ -615,15 +617,15 @@ WHERE m.name = ?1 ORDER BY m.is_default DESC, m.id LIMIT 1
     return query.next() ? range(query) : json(nullptr);
 }
 
-void Storage::set_configuration(const std::string& fingerprint) {
+void Storage::set_configuration(const std::string& configuration) {
     auto* db = db_.get();
     Transaction write(db, "BEGIN IMMEDIATE");
     std::string stored;
     {
-        Statement query(db, "SELECT fingerprint FROM analysis_config WHERE id = 1");
+        Statement query(db, "SELECT configuration FROM analysis_config WHERE id = 1");
         if (query.next()) stored = query.text(0);
     }
-    if (stored == fingerprint) {
+    if (stored == configuration) {
         write.commit();
         return;
     }
@@ -634,10 +636,10 @@ void Storage::set_configuration(const std::string& fingerprint) {
     // incremental publishing deliberately keeps.
     sql(db, "DELETE FROM module_inputs");
     Statement replace(db, R"sql(
-INSERT INTO analysis_config(id,fingerprint) VALUES(1,?1)
-ON CONFLICT(id) DO UPDATE SET fingerprint = excluded.fingerprint
+INSERT INTO analysis_config(id,configuration) VALUES(1,?1)
+ON CONFLICT(id) DO UPDATE SET configuration = excluded.configuration
 )sql");
-    replace.run(fingerprint);
+    replace.run(configuration);
     write.commit();
 }
 

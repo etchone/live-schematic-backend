@@ -3,7 +3,6 @@
 #include "project/module_scan.hpp"
 
 #include <algorithm>
-#include <functional>
 #include <set>
 #include <string_view>
 #include <utility>
@@ -18,8 +17,13 @@ namespace {
 // other macros, and both `+define+` (a later value wins) and `+incdir+` (the
 // first matching header wins) are order sensitive. The four lists are therefore
 // serialized in their original order, never sorted; a separator keeps the
-// sections unambiguous.
-std::string configuration_fingerprint(const Filelist& filelist) {
+// sections unambiguous. The whole text is compared byte for byte, not a digest:
+// a digest can collide, which would serve a graph computed under another macro
+// environment, and a runtime hash such as std::hash is implementation defined,
+// so another standard library or compiler would invalidate the library once for
+// no reason. The payload is only paths and macro definitions, a few kilobytes at
+// most, which is nothing to compare or store.
+std::string analysis_configuration(const Filelist& filelist) {
     std::string text;
     for (const auto& dir : filelist.include_dirs) {
         text += dir.generic_string();
@@ -40,9 +44,7 @@ std::string configuration_fingerprint(const Filelist& filelist) {
         text += source.generic_string();
         text.push_back('\0');
     }
-    // A hash is stable for one runtime, and a changed build at worst invalidates
-    // the library once, which only makes it re-analyse.
-    return std::to_string(std::hash<std::string>{}(text));
+    return text;
 }
 
 }  // namespace
@@ -68,7 +70,7 @@ ProjectService::ProjectService(fs::path filelist, fs::path database)
     // A different include environment or file set invalidates the recorded
     // freshness, so the next request for a variant analyses it again; the
     // accumulated module rows are kept.
-    storage_->set_configuration(configuration_fingerprint(filelist_));
+    storage_->set_configuration(analysis_configuration(filelist_));
 }
 
 void ProjectService::ensure_published(const std::string& name,
