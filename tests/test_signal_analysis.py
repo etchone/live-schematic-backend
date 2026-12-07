@@ -10,7 +10,9 @@ import json
 import sqlite3
 import tempfile
 
-from test_startup_query import check_source, equal, expect_startup_failure, get, require, service, snapshot
+from test_reparse import advance_mtime
+from test_startup_query import (SCHEMA_VERSION, check_source, equal, expect_error, get,
+                                query, require, service, snapshot)
 
 
 FIXTURES = Path(__file__).resolve().parent / "fixtures"
@@ -156,7 +158,7 @@ def check_graph(port, db, source, offset=0, documents=None):
     check_blocks(graph, db, source, nets, check_domains(graph, nets), offset)
 
 
-def expect_version(db, version):
+def expect_version(db, version=SCHEMA_VERSION):
     with closing(sqlite3.connect(db.as_uri() + "?mode=ro", uri=True)) as conn:
         equal(conn.execute("PRAGMA user_version").fetchone(), (version,), "SQLite schema version")
         equal(conn.execute("PRAGMA foreign_key_check").fetchall(), [], "SQLite foreign keys")
@@ -176,7 +178,7 @@ def published_parameters(db, name):
 
 
 def write_layout_document(db):
-    """Store the opaque layout document of the committed signals variant."""
+    """Store the opaque layout document of the published signals variant."""
     with closing(sqlite3.connect(db)) as conn, conn:
         variants = published_parameters(db, "signals")
         require(len(variants) == 1,
@@ -200,12 +202,14 @@ def test_signals(executable):
         manifest.write_text("signals.sv\n", encoding="utf-8")
         database = cwd / "signals.db"
         with service(executable, cwd, manifest, database) as port:
+            # Start-up only indexed the declaration; this request analysed it.
             check_graph(port, database, source)
-            expect_version(database, 9)
+            expect_version(database)
 
         # The layout document lives in module_layouts, which a publish never
         # reads or rewrites. A publish write failure must leave the schema, its
-        # version, and that document exactly as they were.
+        # version, and that document exactly as they were.  Moving the source's
+        # mtime is what makes the next request take the publish path again.
         write_layout_document(database)
         with closing(sqlite3.connect(database)) as conn, conn:
             conn.execute("""
@@ -214,29 +218,49 @@ def test_signals(executable):
                     SELECT RAISE(ABORT, 'fixture publish write failure');
                 END
             """)
-        committed = snapshot(database)
-        expect_startup_failure(executable, cwd, manifest, database, "publish write failure",
-                               diagnostic="fixture publish write failure")
-        equal(snapshot(database), committed, "failed publish preserves the v8 schema and the layout document")
-        expect_version(database, 9)
+        shifted = "// Shift source ranges on the next import.\n" + fixture
+        advance_mtime(source, shifted)
+        with service(executable, cwd, manifest, database) as port:
+            # The start-up scan commits the changed snapshots before any request,
+            # so the baseline is taken once the process is listening: everything
+            # the failing publish would have written must then roll back.
+            committed = snapshot(database)
+            body = expect_error(port, database, MODULE_URL, 500,
+                                "a write failure inside the publish transaction")
+            # The 500 body is the generic fallback, not the SQLite message: the
+            # server does not leak storage diagnostics to the client, and the
+            # error is written to stderr instead.
+            equal(body["error"], "query failed",
+                  "the 500 body is the server's fixed fallback diagnostic")
+            equal(snapshot(database), committed,
+                  "a failed publish preserves the schema and the layout document")
+        equal(snapshot(database), committed,
+              "the failed publish left the database where it was")
+        expect_version(database)
         with closing(sqlite3.connect(database)) as conn, conn:
             conn.execute("DROP TRIGGER fail_publish")
         with service(executable, cwd, manifest, database) as port:
-            check_graph(port, database, source, documents=LAYOUT_DOCUMENT)
-            expect_version(database, 9)
-
-        shifted = "// Shift source ranges on the next import.\n" + fixture
-        source.write_text(shifted, encoding="utf-8")
-        with service(executable, cwd, manifest, database) as port:
             check_graph(port, database, source, offset=1, documents=LAYOUT_DOCUMENT)
-            expect_version(database, 9)
-        baseline = snapshot(database)
+            expect_version(database)
+
+        # A malformed body is no longer a start-up failure: the scan only needs
+        # the text.  The request that elaborates the file answers 422 and the
+        # last committed graph stays.  The baseline is taken after the start has
+        # committed the changed snapshot, so only the failed request is measured.
         invalid = shifted.replace("assign a = b & c;", "assign a = ;", 1)
         require(invalid != shifted, "malformed syntax fixture must replace the original assign")
-        source.write_text(invalid, encoding="utf-8")
-        expect_startup_failure(executable, cwd, manifest, database, "missing assignment expression",
-                               diagnostic=f"{source}:12:")
-        equal(snapshot(database), baseline, "malformed syntax preserves the last committed graph")
+        advance_mtime(source, invalid)
+        with service(executable, cwd, manifest, database) as port:
+            baseline = snapshot(database)
+            body = expect_error(port, database, MODULE_URL, 422,
+                                "a malformed body fails the request that elaborates it")
+            require(f"{source}:12:" in body["error"],
+                    f"the 422 diagnostic must name line 12 of {source}, got {body['error']!r}")
+            equal(snapshot(database), baseline,
+                  "malformed syntax preserves the last committed graph")
+            equal(query(database, "SELECT name FROM modules ORDER BY name"),
+                  [("signals",), ("sink",)],
+                  "the committed variants survive the failed elaboration")
 
 
 def main():

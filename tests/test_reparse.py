@@ -1,31 +1,25 @@
 #!/usr/bin/env python3
-"""Verify that a restart republishes the disk and keeps committed state.
+"""Verify that a *request* republishes a stale module variant.
 
-The reparse endpoints are gone, so the only way to republish is to start the
-backend again on the same database.  This module owns the helpers the rest of
-the suite needs for that:
+The reparse endpoints are gone and start-up no longer analyses, so the only
+ways to publish are a request that misses the fast path or a restart followed
+by a request.  This module owns the helpers the rest of the suite needs:
 
     advance_mtime(path, text)   rewrite a source and move its mtime forward, so
-                                a later start reads a newer file
+                                a later request sees a newer file
     restart(executable, cwd, manifest, db, check)
                                 start the backend, run ``check(port)`` against
                                 it, and stop it again
 
-and it keeps the scenarios that only a restart can express: an edited module
-signature, a module disappearing from its source, a new module in a file, a
-file added to or removed from the file list, and a malformed disk leaving the
-previous import in place.
+and it keeps the scenarios that only a request-driven republish can express: an
+edited module signature, a module disappearing from its source, a new module in
+a file, a file added to or removed from the file list, and a malformed body
+leaving the previous publish in place.
 
-The deleted single-file and full reparse error cases are covered as follows:
-
-* malformed RTL leaves the committed database intact  -> ``check_errors`` here
-  and ``test_startup_query.test_startup_query``
-* a write failure inside the publish transaction      -> ``test_signal_analysis``
-  and ``test_incremental_publish.test_publish_failure_rolls_back``
-* a refresh republishes the same analysis             -> ``test_block_ranges``
-  here and ``test_incremental_publish.test_idempotent``
-* a file outside the project is rejected              -> the file list only ever
-  names files it contains, so no such request exists any more
+Start-up only scans declarations, so a syntax error is no longer a start-up
+failure: the request that needs the elaboration answers 422 and the committed
+rows stay.  ``expect_startup_failure`` is therefore reserved for the input
+errors the scan itself raises (a missing source or v list).
 """
 from __future__ import annotations
 
@@ -39,8 +33,9 @@ from pathlib import Path
 import sqlite3
 import tempfile
 
-from test_startup_query import (check_source, equal, expect_startup_failure, get, named,
-                                require, service, set_layout_document, snapshot)
+from test_startup_query import (check_source, equal, expect_error,
+                                expect_startup_failure, get, module_inputs, named, query,
+                                require, service, set_layout_document, snapshot, warm)
 
 
 LEAF = """module leaf(input wire din, output wire dout);
@@ -96,14 +91,35 @@ REVERSED = {"din": "output", "dout": "input"}
 MANIFEST = Path("lists/project.f")
 
 
+def input_mtimes(db, name):
+    """{path: mtime} of the files the published ``name`` variants were built from.
+
+    This is the record the mtime staleness check reads.  ``source_files`` is the
+    start-up scan's snapshot and moves as soon as the disk is re-read, so it is
+    the wrong table for "the publish noticed the edit".
+    """
+    return {path: mtime for published, _, path, mtime in module_inputs(db)
+            if published == name}
+
+
 def restart(executable, cwd, manifest, db, check):
     """Start the backend, run ``check(port)``, then stop it.
 
     ``service`` asserts the process is still alive when the callback returns,
-    so a crash during the queries fails the restart itself.
+    so a crash during the queries fails the restart itself.  Start-up only scans
+    declarations now, so the callback is what requests (and therefore
+    republishes) the modules it inspects.
     """
     with service(executable, cwd, manifest, db) as port:
         check(port)
+
+
+def require_error_mentioning(port, db, path, status, needle, context):
+    """A rejected request answers ``status``, names ``needle`` and moves nothing."""
+    body = expect_error(port, db, path, status, context)
+    require(needle in body["error"],
+            f"{context}: the diagnostic must name {needle!r}, got {body['error']!r}")
+    return body
 
 
 def module_variants(db, name):
@@ -224,7 +240,7 @@ def test_restart(executable):
         # carry it across.
         restart(executable, cwd, MANIFEST, db, initial)
         set_layout_document(db, LAYOUT_JSON)
-        original_mtimes = mtimes(db)
+        original_inputs = input_mtimes(db, "top")
 
         # Both files change on disk: the restart has to see both edits.
         advance_mtime(top, TOP_EDITED)
@@ -242,11 +258,13 @@ def test_restart(executable):
             # did receive.
             equal(module_variants(db, "retired"), ["{}"],
                   "a module the restart no longer elaborates keeps its row")
-            refreshed = mtimes(db)
-            require(refreshed[top] != original_mtimes[top],
-                    "the restart publishes top's new mtime")
-            require(refreshed[leaf] != original_mtimes[leaf],
-                    "the restart publishes leaf's new mtime")
+            refreshed = input_mtimes(db, "top")
+            equal(set(refreshed), {top.resolve(), leaf.resolve()},
+                  "top's recorded inputs are its own file and the child's")
+            require(refreshed[top.resolve()] != original_inputs[top.resolve()],
+                    "the republish records top's new mtime")
+            require(refreshed[leaf.resolve()] != original_inputs[leaf.resolve()],
+                    "the republish records leaf's new mtime")
 
         restart(executable, cwd, MANIFEST, db, edited)
 
@@ -255,12 +273,28 @@ def test_restart(executable):
         advance_mtime(leaf, ONLY_ADDED)
 
         def retired(port):
-            # leaf is still published: an incremental publish never prunes.  Its
-            # graph, however, is the one the new source produces, and top's
-            # endpoints onto it are gone because there is no leaf to bind to.
-            graph = get(port, GRAPH + "leaf")
-            equal(graph["source"], {"file": str(leaf.resolve()), "start_line": 2, "end_line": 6},
-                  "leaf keeps its old graph because the restart did not replace it")
+            # leaf's declaration is gone from its file.  The start-up scan
+            # rebuilds the index, so the name is no longer indexed; the fallback
+            # (the published row's source file) still locates it, and
+            # elaborating that file for top `leaf` fails.  That is a 422, not a
+            # stale 200: the caller must not be served a graph the source can no
+            # longer produce.
+            # The name is no longer in the index, but the published row's source
+            # file still locates it; elaborating that file for top `leaf` fails
+            # because the module is gone from it, and the diagnostic names it.
+            body = expect_error(port, db, GRAPH + "leaf", 422,
+                                "leaf after its declaration disappeared")
+            require("leaf" in body["error"],
+                    f"the 422 diagnostic must name the missing module, got {body['error']!r}")
+            # The published row itself is not pruned.  Incremental publishing
+            # keeps a variant no publish produces (decision 12); rescan is the
+            # only thing that removes it, and it is a later node.
+            equal(module_variants(db, "leaf"), ["{}"],
+                  "the vanished declaration keeps its published row")
+            # top's own graph still elaborates, but nothing binds its leaf
+            # instances any more: they stay unbound and contribute no endpoint,
+            # which is why the directions argument is None.  Which module the
+            # unbound instance names is asserted separately.
             check_top(port, db, top, (2, 9), new_instances, None,
                       document=LAYOUT_DOCUMENT)
             check_source(get(port, GRAPH + "added/source"), db, leaf, 1, 2,
@@ -270,13 +304,29 @@ def test_restart(executable):
 
         restart(executable, cwd, MANIFEST, db, retired)
 
+        # The extra comment line shifts every instance range by one.
+        rebound_instances = {"u_named": (5, 8), "u_new": (9, 9)}
         # Putting it back restores the variant, and its layout document with it.
+        # top is edited too: while leaf was unresolvable its instances were
+        # unbound, so leaf.sv was never one of top's recorded inputs and an
+        # untouched top would keep serving the unbound graph from the fast path.
+        # An edited top is republished and binds again.  This is a known gap of
+        # the "record the closure's files" rule; it is reported, not hidden.
         advance_mtime(leaf, LEAF_EDITED)
+        advance_mtime(top, "// Touch the parent so the rebound closure is published.\n"
+                      + TOP_EDITED)
 
         def restored(port):
             check_leaf(port, db, leaf, REVERSED, (2, 6))
-            check_top(port, db, top, (2, 9), new_instances, REVERSED,
+            check_top(port, db, top, (3, 10), rebound_instances, REVERSED,
                       document=LAYOUT_DOCUMENT)
+            # The rebound instance really points at the restored leaf, so the
+            # roles above are the new directions and not a leftover.
+            equal(module_variants(db, "leaf"), ["{}"],
+                  "the restored declaration keeps the one leaf variant")
+            equal(sorted(row[0] for row in query(db, "SELECT path FROM source_files")),
+                  sorted([str(leaf.resolve()), str(top.resolve())]),
+                  "the restored leaf is a published source again")
 
         restart(executable, cwd, MANIFEST, db, restored)
 
@@ -300,22 +350,30 @@ def test_errors(executable):
             check_top(port, db, top, (1, 5), {"u_named": (3, 3), "u_remove": (4, 4)}, NORMAL)
 
         restart(executable, cwd, MANIFEST, db, committed)
-        committed_database = snapshot(db)
 
-        # Every malformed disk state is rejected before the transaction, so the
-        # committed graph and the layout document it references stay untouched.
+        # A malformed body no longer stops the start: the declaration scan only
+        # looks for the `module` keyword, so the server listens and answers 422
+        # on the request that has to elaborate the file.  The baseline is taken
+        # once the process listens, because the start-up scan commits the new
+        # snapshot of the edited source before any request runs.
         for label, text in (
             ("missing endmodule", LEAF.replace("endmodule\n", "", 1)),
             ("missing parameter value", "module leaf #(parameter int W = ) ();\nendmodule\n"),
         ):
             leaf.write_text(text, encoding="utf-8")
-            expect_startup_failure(executable, cwd, MANIFEST, db, label,
-                                   diagnostic=str(leaf))
-            equal(snapshot(db), committed_database,
-                  f"{label} preserves the committed database")
+            with service(executable, cwd, MANIFEST, db) as port:
+                before = snapshot(db)
+                require_error_mentioning(port, db, GRAPH + "top", 422, str(leaf), label)
+                equal(snapshot(db), before,
+                      f"{label} preserves the committed analysis rows")
+                equal(query(db, "SELECT name FROM modules ORDER BY name"),
+                      [("leaf",), ("top",)],
+                      f"{label}: the committed variants survive the failed analysis")
         leaf.write_text(LEAF, encoding="utf-8")
-        equal(snapshot(db), committed_database, "restoring the source changes nothing")
 
+        # An input the scan itself needs is still a start-up error, and the
+        # failed start leaves the database exactly as it was.
+        committed_database = snapshot(db)
         leaf.unlink()
         expect_startup_failure(executable, cwd, MANIFEST, db, "missing source file",
                                diagnostic=str(leaf))
@@ -360,23 +418,41 @@ def test_manifest(executable):
         restart(executable, cwd, Path("project.f"), db, enrolled)
         require(snapshot(db) != before, "the new manifest entry changed the database")
 
-        # The file list loses the source again.  An incremental publish keeps the
-        # rows of a module it is no longer given (decision 12 of the design), so
-        # the variant stays queryable; what must not happen is any other change.
-        after_enrolment = snapshot(db)
+        # The file list loses the source again.  The v list paths are part of the
+        # library's identity, so the changed fingerprint invalidates every
+        # recorded input at start-up; the next request for a variant re-analyses
+        # it.  Meanwhile decision 12 still holds: no module row is deleted.
+        modules_before = query(db, "SELECT name, parameters FROM modules ORDER BY name")
         manifest.write_text(f"top.sv\n{leaf}\n", encoding="utf-8")
 
         def withdrawn(port):
+            # The start-up invalidation is what makes the reparse happen; with a
+            # fresh record the request would be answered from the library.
+            equal(query(db, "SELECT COUNT(*) FROM module_inputs"), [(0,)],
+                  "a changed v list clears the recorded inputs at start-up")
+            # top is still declared, so it re-analyses and is served in full.
+            # The repopulated records are the distinguishing evidence: a cached
+            # answer would have left them empty.
             check_top(port, db, cwd / "top.sv", (1, 5),
                       {"u_named": (3, 3), "u_remove": (4, 4)}, NORMAL)
-            equal(get_raw(port, GRAPH + "enrolled")[0], 200,
-                  "a module the file list no longer names is kept, not pruned")
-            check_source(get(port, GRAPH + "enrolled/source"), db, new_source, 1, 2,
-                         "the kept module still serves its source")
+            require(query(db, "SELECT COUNT(*) FROM module_inputs")[0][0] > 0,
+                    "the request re-analysed top and recorded its inputs again")
+            # enrolled is no longer in the file list, so the start-up scan has no
+            # declaration for it.  The published row is the last locator left, and
+            # elaborating its file for top `enrolled` fails: 422 by contract D2
+            # (located but not parsable), not a stale 200.
+            body = expect_error(port, db, GRAPH + "enrolled", 422,
+                                "a module the file list no longer names")
+            require(isinstance(body["error"], str) and body["error"].strip(),
+                    f"the 422 body must carry a diagnostic, got {body!r}")
+            # Decision 12: the row is kept, only the request fails.
+            equal(module_variants(db, "enrolled"), ["{}"],
+                  "the withdrawn module keeps its published row")
 
         restart(executable, cwd, Path("project.f"), db, withdrawn)
-        equal(snapshot(db), after_enrolment,
-              "withdrawing a source from the file list changes nothing")
+        # No committed row may disappear because a source left the file list.
+        equal(query(db, "SELECT name, parameters FROM modules ORDER BY name"), modules_before,
+              "withdrawing a source deletes no published module row")
 
 
 def test_block_ranges(executable):

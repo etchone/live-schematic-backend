@@ -15,12 +15,12 @@ import subprocess
 import tempfile
 from pathlib import Path
 
-from test_reparse import restart
+from test_reparse import advance_mtime, restart
 from test_startup_query import (LISTENING, check_source, equal, expect_startup_failure, get,
-                                named, require, service, snapshot)
+                                named, query, raw_body, require, service, snapshot)
 
 
-SCHEMA_VERSION = 9
+SCHEMA_VERSION = 10
 # The contract suggests 32; the implementation admits 31 nested -f files and
 # rejects the 32nd. The boundary is asserted where it is observable.
 LEVEL_LIMIT = 31
@@ -390,6 +390,7 @@ endmodule
         write_fixture(scope, "options.f", "src/top.sv\n-flists/options.f\n")
         scope_db = scope / "with.db"
         with service(executable, scope, Path("options.f"), scope_db) as port:
+            get(port, "/api/modules/top")
             equal(named(get(port, "/api/modules/top")["ports"], "top ports")["din"]["bit_width"],
                   8, "a +define+ in an imported -f file reaches an earlier source line")
         # The same layout without the -f line takes the other branch: the width
@@ -399,6 +400,7 @@ endmodule
               "the imported option file still holds the define")
         write_fixture(scope, "baseline.f", "src/top.sv\n")
         with service(executable, scope, Path("baseline.f"), scope / "baseline.db") as port:
+            get(port, "/api/modules/top")
             equal(named(get(port, "/api/modules/top")["ports"], "top ports")["din"]["bit_width"],
                   4, "without the imported +define+ top takes the narrow branch")
 
@@ -410,6 +412,7 @@ endmodule
         manifest_scope = scope / "options.f"
         scope_db = scope / "scope.db"
         with service(executable, scope, Path("options.f"), scope_db) as port:
+            get(port, "/api/modules/top")
             equal(named(get(port, "/api/modules/top")["ports"], "top ports")["din"]["bit_width"],
                   8, "the imported define applies to the start that reads the -f file")
 
@@ -419,12 +422,48 @@ endmodule
               "the restarted manifest no longer imports the options file")
 
         def without_options(port):
-            equal(named(get(port, "/api/modules/top")["ports"], "top ports")["din"]["bit_width"],
-                  4, "the restart without the -f import takes the narrow branch")
+            # The include environment is part of the library's identity, so a
+            # start under a different set of `+define+`/`+incdir+`/file paths
+            # invalidates every recorded input even though no source changed.
+            # The request therefore re-analyses and the new branch applies,
+            # without anyone touching a source mtime.
+            graph = get(port, "/api/modules/top")
+            equal(named(graph["ports"], "top ports")["din"]["bit_width"], 4,
+                  "the start without the -f import re-analyses to the narrow branch")
+            # The old value must not linger anywhere: a stale 8 would mean the
+            # variant was served from records computed under the old environment.
+            equal([row for row in named(graph["nets"], "top nets").values()
+                   if row["bit_width"] == 8], [],
+                  "no net of the re-analysed top keeps the wide bit width")
+            # The re-analysis re-recorded its inputs, so the variant is current
+            # again rather than permanently stale.
+            require(query(scope_db, "SELECT COUNT(*) FROM module_inputs")[0][0] > 0,
+                    "the re-analysis recorded no module inputs")
 
         restart(executable, scope, Path("options.f"), scope_db, without_options)
+        # The other half of the same rule: an unchanged include environment must
+        # not invalidate anything.  This start uses the same v list as the one
+        # above, so the fingerprint matches, every recorded input survives, and
+        # the request is answered from the library.  Comparing the tables across
+        # the requests is what makes that testable rather than assumed.
+        inputs_before = query(scope_db, "SELECT module_id, file_id, mtime "
+                                        "FROM module_inputs ORDER BY module_id, file_id")
+        require(inputs_before, "the unchanged start kept no input records at all")
+        with service(executable, scope, Path("options.f"), scope_db) as port:
+            first = raw_body(port, "/api/modules/top")
+            equal(first[0], 200, f"the unchanged start serves top ({first[1]!r})")
+            second = raw_body(port, "/api/modules/top")
+            equal(second, first, "the unchanged start answers the same bytes twice")
+            equal(query(scope_db, "SELECT module_id, file_id, mtime FROM module_inputs "
+                                  "ORDER BY module_id, file_id"), inputs_before,
+                  "an unchanged include environment keeps every recorded input")
+            equal(named(get(port, "/api/modules/top")["ports"], "top ports")["din"]["bit_width"],
+                  4, "the unchanged start keeps the current width")
         # The earlier row of the same module variant is replaced, not duplicated.
         equal(scope_db.is_file(), True, "the restarted scope publishes into its database")
+        equal([row[0] for row in query(scope_db,
+                                      "SELECT parameters FROM modules WHERE name = 'top'")],
+              ["{}"], "the republished top keeps one variant row")
 
         # +incdir+ in an imported -f file resolves a header of the same layout.
         incdir = project / "incdir"
@@ -436,6 +475,7 @@ endmodule
         write_fixture(incdir, "lists/options.f", "+incdir+inc\n")
         write_fixture(incdir, "options.f", "src/top.sv\n-flists/options.f\n")
         with service(executable, incdir, Path("options.f"), incdir / "with.db") as port:
+            get(port, "/api/modules/top")
             equal(named(get(port, "/api/modules/top")["ports"], "top ports")["din"]["bit_width"],
                   5, "+incdir+ in an imported -f file resolves an include")
 
@@ -450,6 +490,8 @@ endmodule
         write_fixture(library, "library.f", "-vlib/leaf.sv\nsrc/top.sv\n")
         library_db = library / "library.db"
         with service(executable, library, Path("library.f"), library_db) as port:
+            # A `-v` module is requested directly before any closure backfilled
+            # it: the request scans the in-memory `-v` texts.
             equal(named(get(port, "/api/modules/leaf")["ports"], "leaf ports")["din"]["direction"],
                   "input", "-v source is parsed and queryable")
             # A module's source range is its whole declaration, as for any other
@@ -457,29 +499,33 @@ endmodule
             equal(len(leaf_source.splitlines()), 2, "the library fixture spans two lines")
             check_source(get(port, "/api/modules/leaf/source"), library_db,
                          library / "lib/leaf.sv", 1, 2, "-v module source")
-        # A -v file is analysed but its declarations are NOT indexed in this
-        # node: the index covers ordinary sources only and every row records
-        # from_library 0 (filling library rows in belongs to batch two).
-        # The -v file is published (it has a source_files row) but declares
-        # nothing in the index, unlike an ordinary source with the same body.
-        equal(read_source_rows(library_db),
-              {(library / "src/top.sv").resolve(): ["top"],
-               (library / "lib/leaf.sv").resolve(): []},
-              "only ordinary sources are indexed; the -v file contributes no row")
-        equal({row[2] for row in indexed_pairs(library_db)}, {0},
-              "every row records from_library 0 in this node")
+        # Contract 3: a closure that touches a `-v` file backfills its
+        # declarations with from_library=1.  The request above reached `leaf`, so
+        # the library file is indexed now, together with its snapshot; the
+        # ordinary source keeps from_library=0.
+        equal(sorted(read_source_rows(library_db).items()),
+              sorted([(library / "src/top.sv", ["top"]),
+                      (library / "lib/leaf.sv", ["leaf"])]),
+              "the touched -v file is indexed beside the ordinary source")
+        equal(sorted(indexed_pairs(library_db)),
+              sorted([(str((library / "src/top.sv").resolve()), "top", 0),
+                      (str((library / "lib/leaf.sv").resolve()), "leaf", 1)]),
+              "the backfilled library row records from_library 1")
         equal([row[0] for row in indexed_pairs(library_db)
-               if row[1] == "leaf"], [], "the library module has no index row")
+               if row[1] == "leaf" and row[2] != 1], [],
+              "the library module's only index row is the backfilled one")
         # A top that instantiates the library module resolves the instance only
         # when the library file was really analysed: dropping the -v entry must
         # leave the instance unbound, which shows the -v file was the source.
         write_fixture(library, "src/top.sv", TOP_WITH_LEAF)
         with service(executable, library, Path("library.f"), library / "bound.db") as port:
+            get(port, "/api/modules/top")
             equal(named(get(port, "/api/modules/top")["instances"], "top instances")["u_leaf"]["target"],
                   "leaf", "-v source takes part in analysis")
         write_fixture(library, "without.f", "src/top.sv\n")
         with service(executable, library, Path("without.f"), library / "without.db") as port:
             get(port, "/api/modules/leaf", expected_status=404)
+            get(port, "/api/modules/top")
             equal(named(get(port, "/api/modules/top")["instances"], "top instances")["u_leaf"]["target"],
                   "leaf",
                   "without the -v entry the instance still names its target (unbound)")
@@ -570,24 +616,35 @@ def test_file_list_failures(executable):
                     f"{name}: the diagnostic line does not start at {location!r}")
 
         # Contract 5.10: the same layouts succeed once the referenced file
-        # exists, so each failure above is caused by the missing file only.
+        # exists, so each failure above is caused by the missing file only.  The
+        # two cases now differ: an imported -f source is an ordinary source and
+        # is scanned at start-up, while a `-v` file is only read when a closure
+        # reaches it, which `top` does not.
         write_fixture(project, "src/extra.sv", "module extra();\nendmodule\n")
-        for name, text, expected in (("legal_import", "src/top.sv\n-ffilelist.f\n",
-                                      ["top"]),
-                                     ("legal_library", "src/top.sv\n-vsrc/extra.sv\n",
-                                      ["top"])):
-            (project / "filelist.f").write_text("src/extra.sv\n", encoding="utf-8")
-            manifest = project / f"{name}.f"
-            manifest.write_text(text, encoding="utf-8")
-            db = project / f"{name}.db"
-            with service(executable, project, Path(f"{name}.f"), db) as port:
-                get(port, "/api/modules/top")
-            # The imported/v-listed file is really consumed: extra is published.
-            equal(sorted(read_source_rows(db)), sorted(
-                {(project / "src/top.sv").resolve(), (project / "src/extra.sv").resolve()}),
-                  f"{name}: the referenced file is published")
-            equal(read_source_rows(db)[(project / "src/top.sv").resolve()], expected,
-                  f"{name}: the ordinary source keeps its declaration")
+        (project / "filelist.f").write_text("src/extra.sv\n", encoding="utf-8")
+        imported = project / "legal_import.f"
+        imported.write_text("src/top.sv\n-ffilelist.f\n", encoding="utf-8")
+        imported_db = project / "legal_import.db"
+        with service(executable, project, Path("legal_import.f"), imported_db) as port:
+            get(port, "/api/modules/top")
+        equal(sorted(read_source_rows(imported_db)), sorted(
+            {(project / "src/top.sv").resolve(), (project / "src/extra.sv").resolve()}),
+              "an imported -f source is indexed at start-up")
+        equal(read_source_rows(imported_db)[(project / "src/top.sv").resolve()], ["top"],
+              "the ordinary source keeps its declaration")
+
+        library = project / "legal_library.f"
+        library.write_text("src/top.sv\n-vsrc/extra.sv\n", encoding="utf-8")
+        library_db = project / "legal_library.db"
+        with service(executable, project, Path("legal_library.f"), library_db) as port:
+            get(port, "/api/modules/top")
+            # Contract 3.3: a `-v` file no closure reaches is neither parsed nor
+            # snapshotted, so it is absent from the index and from source_files.
+            equal(read_source_rows(library_db),
+                  {(project / "src/top.sv").resolve(): ["top"]},
+                  "an unreached -v file contributes neither a snapshot nor an index row")
+            equal([row for row in indexed_pairs(library_db) if row[2] != 0], [],
+                  "no library row is backfilled because nothing touched the file")
 
 
 def test_file_list_failure_preserves_database(executable):

@@ -74,6 +74,7 @@ SCHEMA_TABLES = {
     "source_files", "modules", "instances", "nets", "module_ports", "net_endpoints",
     "clock_domains", "functional_blocks", "block_accesses", "block_enables",
     "logic_blocks", "logic_block_members", "module_layouts", "module_declarations",
+    "module_inputs", "analysis_config",
 }
 SCHEMA_COLUMNS = {
     "modules": {"id", "name", "parameters", "is_default", "file_id", "start_line", "end_line"},
@@ -125,7 +126,7 @@ def source_key(location):
 
 
 def check_schema(db):
-    expect_version(db, 9)
+    expect_version(db)
     with closing(sqlite3.connect(db.as_uri() + "?mode=ro", uri=True)) as conn:
         tables = {row[0] for row in conn.execute(
             "SELECT name FROM sqlite_master WHERE type = 'table'")}

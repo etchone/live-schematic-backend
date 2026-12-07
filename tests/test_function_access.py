@@ -392,7 +392,7 @@ def test_extended_subroutines(executable):
         db = cwd / "extras.db"
         with service(executable, cwd, manifest, db) as port:
             check_extras(port, db, source)
-        expect_version(db, 9)
+        expect_version(db)
         require(db.is_file(), "extended subroutine analysis did not create the database")
 
 
@@ -420,7 +420,7 @@ def test_function_access(executable):
             check_missing(port, db)
 
         restart(executable, cwd, manifest, db, duplicate_call)
-        expect_version(db, 9)
+        expect_version(db)
         require(db.is_file(), "function access queries did not create the database")
 
 

@@ -45,8 +45,10 @@ std::string url_decode(const std::string& text) {
     return result;
 }
 
-// Maps a rejected request to its status: invalid input, unknown target, or a
-// conflict with committed state. Any other failure is a server error.
+// Maps a rejected request to its status: invalid input, unknown target, a
+// conflict with committed state, or RTL that cannot be analysed (the project
+// files are the request's input, so that is 422). Any other failure is a server
+// error; SQLite write failures stay 500.
 Rest::Route::Result error_response(Http::ResponseWriter& response, const std::exception& error,
                                    const char* fallback) {
     std::cerr << error.what() << '\n';
@@ -58,6 +60,12 @@ Rest::Route::Result error_response(Http::ResponseWriter& response, const std::ex
     }
     if (dynamic_cast<const QueryError*>(&error)) {
         return respond(response, Http::Code::Bad_Request, {{"error", error.what()}});
+    }
+    // A request that needed a parse reports an unreadable or unelaboratable
+    // project here. Start-up no longer elaborates, so this only happens per
+    // request.
+    if (dynamic_cast<const AnalysisError*>(&error)) {
+        return respond(response, Http::Code::Unprocessable_Entity, {{"error", error.what()}});
     }
     return respond(response, Http::Code::Internal_Server_Error, {{"error", fallback}});
 }

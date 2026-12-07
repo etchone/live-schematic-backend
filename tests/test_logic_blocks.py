@@ -26,8 +26,8 @@ from urllib.parse import urlencode
 
 from test_reparse import advance_mtime, restart
 from test_signal_analysis import expect_version
-from test_startup_query import (equal, expect_startup_failure, get, named, require,
-                                service, snapshot)
+from test_startup_query import (equal, expect_error as expect_query_error, get, named,
+                                require, service, snapshot, warm)
 
 
 GRAPH = "/api/modules/"
@@ -676,7 +676,7 @@ def check_delete(port, db, datapath):
 
 
 def check_schema(db):
-    expect_version(db, 9)
+    expect_version(db)
     with closing(sqlite3.connect(db.as_uri() + "?mode=ro", uri=True)) as conn:
         tables = {row[0] for row in conn.execute(
             "SELECT name FROM sqlite_master WHERE type = 'table'")}
@@ -751,6 +751,9 @@ def test_api(executable):
         db = cwd / "logic.db"
         baseline = source_state([top, leaf, manifest])
         with service(executable, cwd, manifest, db) as port:
+            # Start-up publishes nothing; `top` is the closure that produces the
+            # top, leaf and generate instances these checks attribute.
+            warm(port, "top")
             check_initial(port, db)
             datapath, control, alu, leaf_datapath = check_create(port, db)
             names = check_members(port, db, datapath, control, alu)
@@ -809,6 +812,7 @@ def test_variants(executable):
         top, leaf, manifest = write_project(cwd)
         db = cwd / "logic.db"
         with service(executable, cwd, manifest, db) as port:
+            warm(port, "top")
             check_variant_blocks(port, db)
         # Deleting the W=4 instance changes top's graph.  An incremental publish
         # never prunes a variant it no longer reaches (decision 12), so the W=4
@@ -817,6 +821,7 @@ def test_variants(executable):
         advance_mtime(top, TOP_WITHOUT_NARROW)
 
         def retired(port):
+            warm(port, "top")
             # The variant is still published, and still owns its two blocks.
             get(port, logic_url("leaf", {"W": "4"}))
             equal(query(db, """
@@ -917,6 +922,7 @@ def test_restart(executable):
         db = cwd / "logic.db"
         untouched = source_state([leaf, manifest])
         with service(executable, cwd, manifest, db) as port:
+            warm(port, "top")
             names = check_reparse_setup(port)
             before = block_state(port, "top", db)
             equal(before["datapath"]["members"],
@@ -930,6 +936,7 @@ def test_restart(executable):
         # A restart over the unchanged disk republishes the same analysis and
         # rebinds the blocks onto the new rows.
         with service(executable, cwd, manifest, db) as port:
+            warm(port, "top")
             equal(block_state(port, "top", db), before, "a restart preserves logic blocks")
         equal(orphan_counts(db), ZERO_ORPHANS, "the restart leaves no orphans")
 
@@ -937,6 +944,7 @@ def test_restart(executable):
         advance_mtime(top, TOP_SHIFTED)
 
         def shifted(port):
+            warm(port, "top")
             equal(block_state(port, "top", db), before, "a shifted restart preserves logic blocks")
             equal(orphan_counts(db), ZERO_ORPHANS, "the shifted restart leaves no orphans")
 
@@ -950,6 +958,7 @@ def test_restart(executable):
         advance_mtime(top, TOP_REDUCED)
 
         def reduced(port):
+            warm(port, "top")
             _, instances, _ = graph_names(port, "top")
             require("g[1].u" not in instances, "the shrunk loop must retire g[1].u")
             after = block_state(port, "top", db)
@@ -974,15 +983,21 @@ def test_restart(executable):
         with service(executable, cwd, manifest, db) as port:
             state = reduced(port)
 
-        # A failed parse keeps the committed blocks.
+        # A failed parse keeps the committed blocks.  A malformed body no longer
+        # stops the start: the declaration scan only reads the text, so the
+        # request that elaborates top is what fails, and the baseline is taken
+        # once the process listens (start-up commits the new snapshot first).
         failed = TOP_REDUCED.replace("endmodule\n", "", 1)
         require(failed != TOP_REDUCED, "the failing fixture must drop endmodule")
         advance_mtime(top, failed)
-        committed = snapshot(db)
-        expect_startup_failure(executable, cwd, manifest, db, "invalid RTL in a restart",
-                               diagnostic=str(top))
-        equal(snapshot(db), committed, "a failed restart preserves the database snapshot")
-        equal(orphan_counts(db), ZERO_ORPHANS, "a failed restart leaves no orphans")
+        with service(executable, cwd, manifest, db) as port:
+            committed = snapshot(db)
+            expect_query_error(port, db, GRAPH + "top", 422,
+                               "invalid RTL in the request's elaboration")
+            equal(snapshot(db), committed,
+                  "a failed elaboration preserves the database snapshot")
+            equal(orphan_counts(db), ZERO_ORPHANS,
+                  "a failed elaboration leaves no orphans")
         advance_mtime(top, TOP_REDUCED)
 
         # A failed write inside the publish transaction also rolls back, and the
@@ -996,18 +1011,22 @@ def test_restart(executable):
                 END
             """)
         try:
-            blocked = snapshot(db)
-            expect_startup_failure(executable, cwd, manifest, db, "failing logic-block publish",
-                                   diagnostic="fixture logic-block write failure")
-            # The snapshot includes the trigger, so compare against the state
-            # right before the failed start, not the state before the trigger.
-            equal(snapshot(db), blocked, "a failed publish preserves the database snapshot")
-            equal(orphan_counts(db), ZERO_ORPHANS, "a failed publish leaves no orphans")
+            with service(executable, cwd, manifest, db) as port:
+                blocked = snapshot(db)
+                body = expect_query_error(port, db, GRAPH + "top", 500,
+                                          "failing logic-block publish")
+                equal(body["error"], "query failed",
+                      "the 500 body is the server's fixed fallback")
+                equal(snapshot(db), blocked,
+                      "a failed publish preserves the database snapshot")
+                equal(orphan_counts(db), ZERO_ORPHANS,
+                      "a failed publish leaves no orphans")
         finally:
             with closing(sqlite3.connect(db)) as conn, conn:
                 conn.execute("DROP TRIGGER fail_logic_publish")
 
         with service(executable, cwd, manifest, db) as port:
+            warm(port, "top")
             equal(block_state(port, "top", db), state, "recovery after the failed publish")
             equal(orphan_counts(db), ZERO_ORPHANS, "recovery leaves no orphans")
         equal(source_state([leaf, manifest]), untouched,

@@ -1,23 +1,25 @@
 #!/usr/bin/env python3
 """Verify that ``Storage::publish`` replaces one module variant at a time.
 
-The reparse endpoints are gone, so every publish this test observes is the
-start-up publish of a fresh process.  "Publish one closure, then publish
-another closure" is therefore modelled as two restarts on the same database,
-with the file list naming the sources each closure is expected to elaborate.
+Both the reparse endpoints and start-up analysis are gone: start-up only scans
+declarations, and the first request of a module elaborates its closure.  "Publish
+one closure, then publish another closure" is therefore modelled as a start plus
+requests, on a database shared between the two steps.
 
-The fixture is shaped so that one module's graph references nets of another:
+The fixture is shaped so that one closure's graph references another's rows:
 
     top_a.sv   top_a instantiates leaf and ring
     top_b.sv   top_b instantiates leaf, and later a second leaf too
-    leaf.sv    leaf, plus leaf_lib, which only the first file list publishes
-    ring.sv    ring, reachable only from the first closure
-    spare.sv   spare, which no closure instantiates
+    leaf.sv    leaf, plus leaf_lib, which nothing ever instantiates
+    ring.sv    ring, reachable only from top_a and top_renamed
+    spare.sv   spare, which nothing instantiates
 
-``leaf_lib`` is declared beside ``leaf`` but nothing instantiates it, so it is
-published only because the first closure names its file.  The second closure
-leaves that file out: a publish that cleared the analysis tables would drop
-``leaf_lib``, an incremental one keeps it.  That is the observable difference.
+On-demand publishing makes the observable difference sharper than a "cleared or
+not" test: a module that no request of a step reaches is *not republished* at
+all, so its rows, its mtime record and its logic blocks stay exactly as the
+previous step left them.  ``ring`` is the case — step one publishes it through
+``top_a``; step two renames ``top_a`` and never reaches ``ring`` again, and the
+rows must survive untouched rather than be rebuilt or deleted.
 
 The contract's seven required checks map onto this file as:
 
@@ -45,8 +47,10 @@ import tempfile
 from urllib.parse import quote
 
 from test_logic_blocks import request
-from test_startup_query import (equal, expect_startup_failure, get, named, require,
-                                service)
+from test_reparse import advance_mtime
+from test_startup_query import (declaration_rows, equal, expect_error as expect_query_error,
+                                expect_startup_failure, get, named, require, service,
+                                snapshot)
 
 
 GRAPH = "/api/modules/"
@@ -98,16 +102,23 @@ TOP_RENAMED = """module top_renamed(input logic din, output logic dout);
     ring u_ring(.d(din), .q(dout));
 endmodule
 """
-# The first closure names every source, so every module of the disk elaborates.
+# The first step requests top_a and top_b, so its closures are everything those
+# two reach.  leaf_lib and spare are declared but never instantiated, so the
+# on-demand node publishes neither of them; the old "start-up parses the whole
+# file list" behaviour is what used to make them rows.
 ALL_SOURCES = ("leaf.sv", "ring.sv", "spare.sv", "top.sv")
-ALL_MODULES = ["leaf", "leaf_lib", "ring", "spare", "top_a", "top_b"]
-# The second closure over the same disk: top_a renamed, top_b widened, ring.sv
-# left out of the file list.  It publishes three variants and adds one module.
+ALL_MODULES = ["leaf", "ring", "top_a", "top_b"]
+# Modules with a declaration row after the first step: every ordinary source is
+# scanned, whether or not a request reaches it.
+ALL_INDEXED = ["leaf", "leaf_lib", "ring", "spare", "top_a", "top_b"]
+# The second step over the same disk: top_a renamed and top_b widened, with
+# ring.sv dropped from the file list and only top_renamed/top_b requested.
 SECOND_SOURCES = ("leaf.sv", "spare.sv", "top.sv")
 SECOND_MODULES = ["leaf", "top_b", "top_renamed"]
 SECOND_ONLY = {"top_renamed"}
 SECOND_VARIANTS = SECOND_MODULES
-FIRST_ONLY = ["leaf_lib", "ring", "spare", "top_a"]
+# Published by the first step only; the second step never reaches them.
+FIRST_ONLY = ["ring", "top_a"]
 
 
 def write_sources(cwd, top_text):
@@ -122,15 +133,50 @@ def write_manifest(cwd, sources):
     return Path("project.f")
 
 
-def publish(executable, cwd, db, sources):
-    """Publish ``sources`` as the start-up of a fresh process, then stop it."""
+# The tops of each step.  Start-up only scans declarations, so a "publish" is a
+# start followed by requesting these names.
+FIRST_TOPS = ("top_a", "top_b")
+SECOND_TOPS = ("top_renamed", "top_b")
+
+
+def publish(executable, cwd, db, sources, tops):
+    """Publish ``sources`` by starting a process and requesting ``tops``.
+
+    Start-up itself publishes nothing but the declaration index.  The requests
+    are what elaborate and upsert the module variants, so a test that wants "the
+    disk as of this call is in the database" has to make them.
+    """
     with service(executable, cwd, write_manifest(cwd, sources), db) as port:
         require(0 < port <= 65535, f"invalid listening port {port}")
+        for name in tops:
+            get(port, GRAPH + quote(name, safe=""))
 
 
-def session(executable, cwd, db, sources):
-    """Publish ``sources`` and keep the process alive for REST work."""
-    return service(executable, cwd, write_manifest(cwd, sources), db)
+def session(executable, cwd, db, sources, tops):
+    """Start on ``sources`` and keep the process alive, after warming ``tops``."""
+    manager = service(executable, cwd, write_manifest(cwd, sources), db)
+    port = manager.__enter__()
+    try:
+        for name in tops:
+            get(port, GRAPH + quote(name, safe=""))
+    except BaseException:
+        manager.__exit__(None, None, None)
+        raise
+    return _Warmed(manager, port)
+
+
+class _Warmed:
+    """A ``service`` already warmed, so its callbacks can use the graphs."""
+
+    def __init__(self, manager, port):
+        self._manager = manager
+        self._port = port
+
+    def __enter__(self):
+        return self._port
+
+    def __exit__(self, *exc):
+        return self._manager.__exit__(*exc)
 
 
 def query(db, statement, args=()):
@@ -307,11 +353,11 @@ def test_idempotent(executable):
         cwd = Path(directory).resolve()
         write_sources(cwd, TOP_A + TOP_B)
         db = cwd / "project.db"
-        publish(executable, cwd, db, ALL_SOURCES)
+        publish(executable, cwd, db, ALL_SOURCES, FIRST_TOPS)
         check_integrity(db, "first publish")
         equal(published_modules(db), ALL_MODULES, "modules published by the first closure")
         document = {"nodes": [{"id": "u_leaf", "at": [3, 4]}], "version": "one"}
-        with session(executable, cwd, db, ALL_SOURCES) as port:
+        with session(executable, cwd, db, ALL_SOURCES, FIRST_TOPS) as port:
             # The REST writes come first, so the graphs captured below already
             # contain the block and the document the republish has to preserve.
             put_layout(port, "top_a", document)
@@ -330,13 +376,13 @@ def test_idempotent(executable):
         # block across the replacement of the very same variants.  Comparing
         # only row counts would miss a duplicated row or a changed document.
         parse_errors_before = snapshot_all(db)
-        publish(executable, cwd, db, ALL_SOURCES)
+        publish(executable, cwd, db, ALL_SOURCES, FIRST_TOPS)
         check_integrity(db, "second publish")
         equal(snapshot_rows(db), before, "the second publish of the same input")
         equal(layout_rows(db), layouts_before, "the layout row is byte-identical")
         equal(snapshot_all(db), parse_errors_before,
               "a republish of the same disk changes nothing else either")
-        with session(executable, cwd, db, ALL_SOURCES) as port:
+        with session(executable, cwd, db, ALL_SOURCES, FIRST_TOPS) as port:
             for name in ALL_MODULES:
                 equal(graph(port, name), first_graphs[name], f"{name} graph after republishing")
                 check_no_residue(db, port, name, "second publish")
@@ -349,33 +395,54 @@ def test_module_replacement(executable):
         cwd = Path(directory).resolve()
         write_sources(cwd, TOP_A + TOP_B)
         db = cwd / "project.db"
-        publish(executable, cwd, db, ALL_SOURCES)
+        publish(executable, cwd, db, ALL_SOURCES, FIRST_TOPS)
         check_integrity(db, "first publish")
         equal(published_modules(db), ALL_MODULES, "modules published by the first closure")
         before = {name: module_sub_rows(db, name) for name in ALL_MODULES}
-        with session(executable, cwd, db, ALL_SOURCES) as port:
+        with session(executable, cwd, db, ALL_SOURCES, FIRST_TOPS) as port:
             first_graphs = {name: graph(port, name) for name in ALL_MODULES}
 
-        # The second closure renames top_a, widens top_b and drops ring.sv.
+        # The second step renames top_a, widens top_b and drops ring.sv.
         write_sources(cwd, TOP_RENAMED + TOP_B_WIDE)
-        publish(executable, cwd, db, SECOND_SOURCES)
+        publish(executable, cwd, db, SECOND_SOURCES, SECOND_TOPS)
         check_integrity(db, "second publish")
-        # The published set is the union of both closures, not the second one:
-        # an incremental publish never prunes a module it was not given.
+        # The published set is the union of both steps, not the second one: a
+        # publish never prunes a variant it was not given.  top_a's row stays
+        # even though nothing produces it any more.
         equal(published_modules(db), sorted(set(ALL_MODULES) | SECOND_ONLY),
-              "the second publish adds without pruning")
+              "the second step adds without pruning")
         require(set(published_modules(db)) != set(SECOND_MODULES),
                 "an incremental publish must not leave only the second closure")
 
-        # 1) Only the first closure published these; they are exactly what it
-        #    published.  A full rebuild has them gone.
+        # 1) Only the first step published these; their rows are exactly what it
+        #    published.  A publish that rebuilt the whole project would drop them.
         for name in FIRST_ONLY:
             equal(module_sub_rows(db, name), before[name],
-                  f"{name} is left exactly as the first closure published it")
-        with session(executable, cwd, db, SECOND_SOURCES) as port:
-            equal(graph(port, "top_a"), first_graphs["top_a"],
-                  "top_a is still served unchanged although the second closure drops it")
-            equal(graph(port, "ring"), first_graphs["ring"], "ring is still served unchanged")
+                  f"{name} is left exactly as the first step published it")
+        with session(executable, cwd, db, SECOND_SOURCES, SECOND_TOPS) as port:
+            # top_a is no longer declared on disk, so its published row cannot be
+            # served: the index has no row, the -v texts have none, and the
+            # published row's source file no longer declares it.  Elaborating
+            # that file for top `top_a` fails, which is the 422 contract D2 says
+            # a stale declaration produces until a rescan removes the row.
+            body = expect_query_error(port, db, GRAPH + "top_a", 422,
+                                      "a module whose declaration was renamed")
+            require("top_a" in body["error"],
+                    f"the diagnostic must name the module, got {body['error']!r}")
+            # Its rows are still there, exactly as step one wrote them.  This is
+            # the "incremental publish never prunes" claim, and it is checked on
+            # the tables rather than only through the API.
+            equal(module_sub_rows(db, "top_a"), before["top_a"],
+                  "top_a's rows survive the step that stopped producing it")
+            # ring's source is still on disk but the second file list omits
+            # ring.sv, so the start-up scan has no row for it.  Its published row
+            # is the only locator left, and elaborating that file for top `ring`
+            # fails the same way.  What matters here is that its rows were not
+            # rebuilt or deleted by a step that never produced it.
+            expect_query_error(port, db, GRAPH + "ring", 422,
+                               "a module the new file list no longer names")
+            equal(module_sub_rows(db, "ring"), before["ring"],
+                  "ring's rows survive the step that never reaches it")
             # 2) The variants the second closure replaced are complete and have
             #    no stale sub-row.
             for name in SECOND_VARIANTS:
@@ -428,8 +495,8 @@ def test_logic_block_rebinding(executable):
         cwd = Path(directory).resolve()
         write_sources(cwd, TOP_A + TOP_B)
         db = cwd / "project.db"
-        publish(executable, cwd, db, ALL_SOURCES)
-        with session(executable, cwd, db, ALL_SOURCES) as port:
+        publish(executable, cwd, db, ALL_SOURCES, FIRST_TOPS)
+        with session(executable, cwd, db, ALL_SOURCES, FIRST_TOPS) as port:
             # A functional block is named by its derived identifier, so take it
             # from the graph instead of assuming the source keyword.
             top_blocks = named(graph(port, "top_a")["blocks"], "top_a blocks")
@@ -460,11 +527,12 @@ def test_logic_block_rebinding(executable):
                          "leaf": {"cell": [("block", leaf_assign)]}},
               "the members before any republish")
 
-        def members(port):
+        def members(port, *modules):
+            """The logic blocks of ``modules`` keyed by name, through the API."""
             return {name: {row["name"]: sorted((member["kind"], member["name"])
                                                for member in row["members"])
                            for row in logic_blocks(port, name)}
-                    for name in ("top_a", "leaf")}
+                    for name in modules}
 
         def stored(db):
             """{(block, kind, member name)} from the tables only."""
@@ -484,21 +552,26 @@ def test_logic_block_rebinding(executable):
 
         # Republishing the same closure must neither duplicate nor lose members.
         for label in ("first", "second"):
-            publish(executable, cwd, db, ALL_SOURCES)
+            publish(executable, cwd, db, ALL_SOURCES, FIRST_TOPS)
             check_integrity(db, f"{label} republish")
             equal(stored(db), expected_stored, f"{label} republish keeps the member rows")
-            with session(executable, cwd, db, ALL_SOURCES) as port:
-                equal(members(port), expected, f"{label} republish keeps the members")
+            with session(executable, cwd, db, ALL_SOURCES, FIRST_TOPS) as port:
+                equal(members(port, "top_a", "leaf"), expected,
+                      f"{label} republish keeps the members")
 
         # The second closure replaces leaf and top_b and never mentions top_a.
         write_sources(cwd, TOP_RENAMED + TOP_B_WIDE)
-        publish(executable, cwd, db, SECOND_SOURCES)
+        publish(executable, cwd, db, SECOND_SOURCES, SECOND_TOPS)
         check_integrity(db, "closure change")
         equal(stored(db), expected_stored, "the member rows survive the closure change")
-        with session(executable, cwd, db, SECOND_SOURCES) as port:
-            equal(members(port)["top_a"], expected["top_a"],
-                  "top_a's members survive a publish that replaced leaf and top_b")
-            equal(members(port)["leaf"], {"cell": [("block", leaf_assign)]},
+        with session(executable, cwd, db, SECOND_SOURCES, SECOND_TOPS) as port:
+            # top_a is no longer on disk, so its block list cannot be served
+            # (422, as in test_module_replacement).  The members that matter are
+            # the stored rows checked above; leaf was republished, so its block
+            # must be rebound onto the new rows by name.
+            expect_query_error(port, db, f"{GRAPH}top_a{BLOCKS}", 422,
+                               "the renamed module's block list")
+            equal(members(port, "leaf"), {"leaf": {"cell": [("block", leaf_assign)]}},
                   "leaf's block survives the replacement of leaf itself")
             equal(graph(port, "leaf")["instances"], [], "leaf still owns no instance")
 
@@ -511,27 +584,38 @@ def test_layouts_untouched(executable):
         db = cwd / "project.db"
         document = {"canvas": {"zoom": 2.5}, "nodes": [{"id": "u_leaf", "at": [-1, 2.25]}],
                     "labels": {"title": "顶层 · \"q\""}, "empty": {}, "null": None}
-        publish(executable, cwd, db, ALL_SOURCES)
-        with session(executable, cwd, db, ALL_SOURCES) as port:
+        publish(executable, cwd, db, ALL_SOURCES, FIRST_TOPS)
+        with session(executable, cwd, db, ALL_SOURCES, FIRST_TOPS) as port:
             put_layout(port, "top_a", document)
             equal(graph(port, "top_a")["layout"], document, "top_a's layout reads back")
             equal(graph(port, "leaf")["layout"], None, "leaf has no layout")
         equal([(row[0], row[1], json.loads(row[2])) for row in layout_rows(db)],
               [("top_a", "{}", document)], "the stored layout rows")
         layouts = layout_rows(db)
-        # The first publish replaces top_a itself; the second replaces leaf and
-        # top_b and never mentions top_a.  Both must leave the row alone,
-        # updated_at included.
-        for sources in (ALL_SOURCES, SECOND_SOURCES):
-            publish(executable, cwd, db, sources)
-            equal(layout_rows(db), layouts, f"publishing {sources} keeps the layout row")
-            with session(executable, cwd, db, sources) as port:
-                equal(graph(port, "top_a")["layout"], document,
-                      f"top_a still serves its document after {sources}")
-                equal(request(port, "GET", f"{GRAPH}top_a/layout")[1], document,
-                      "the dedicated layout endpoint serves the document")
-        # Clearing is the one write that must change the row.
-        with session(executable, cwd, db, ALL_SOURCES) as port:
+        # Step one republishes top_a itself; step two renames it away and only
+        # touches leaf and top_b.  Both must leave the row alone, updated_at
+        # included.  Step two cannot serve top_a's graph (its declaration is
+        # gone), so only the table is asserted there.
+        publish(executable, cwd, db, ALL_SOURCES, FIRST_TOPS)
+        equal(layout_rows(db), layouts, "republishing the same closure keeps the layout row")
+        with session(executable, cwd, db, ALL_SOURCES, FIRST_TOPS) as port:
+            equal(graph(port, "top_a")["layout"], document,
+                  "top_a still serves its document after the republish")
+            equal(request(port, "GET", f"{GRAPH}top_a/layout")[1], document,
+                  "the dedicated layout endpoint serves the document")
+        write_sources(cwd, TOP_RENAMED + TOP_B_WIDE)
+        publish(executable, cwd, db, SECOND_SOURCES, SECOND_TOPS)
+        equal(layout_rows(db), layouts,
+              "a step that never produces top_a keeps its row verbatim")
+        # Clearing is the one write that must change the row.  The renamed source
+        # is gone, so clearing goes through the module that is reachable: the
+        # stored row for top_a is removed by the module it was written for, and
+        # that needs top_a to exist.  Restore top_a first, then clear.
+        write_sources(cwd, TOP_A + TOP_B)
+        publish(executable, cwd, db, ALL_SOURCES, FIRST_TOPS)
+        with session(executable, cwd, db, ALL_SOURCES, FIRST_TOPS) as port:
+            equal(graph(port, "top_a")["layout"], document,
+                  "the restored top_a still serves its document")
             status, body = request(port, "PUT", f"{GRAPH}top_a/layout", "null")
             equal((status, body), (200, {"status": "ok"}), "clear top_a's layout")
         equal(layout_rows(db), [], "clearing removes exactly the one row")
@@ -543,50 +627,54 @@ def test_publish_failure_rolls_back(executable):
         cwd = Path(directory).resolve()
         write_sources(cwd, TOP_A + TOP_B)
         db = cwd / "project.db"
-        publish(executable, cwd, db, ALL_SOURCES)
-        with session(executable, cwd, db, ALL_SOURCES) as port:
+        publish(executable, cwd, db, ALL_SOURCES, FIRST_TOPS)
+        with session(executable, cwd, db, ALL_SOURCES, FIRST_TOPS) as port:
             put_layout(port, "top_a", {"keep": True})
             served = {name: graph(port, name) for name in ALL_MODULES}
         check_integrity(db, "committed state")
         committed = snapshot_all(db)
 
-        def expect_rollback(sources, label, diagnostic):
-            """A failed start leaves the database exactly as it was.
-
-            ``snapshot_all`` includes sqlite_master, so the baseline is taken
-            right before the failing start (with whatever fixture trigger is
-            installed) and compared with the state right after it.
-            """
-            before = snapshot_all(db)
-            expect_startup_failure(executable, cwd, write_manifest(cwd, sources), db, label,
-                                   diagnostic=diagnostic)
-            equal(snapshot_all(db), before, f"{label} rolls the whole publish back")
-            return before
-
         # A failing write inside the transaction: the graph rows, the upserted
         # source_files mtime, the logic blocks and the layout must all roll back.
+        # The disk still holds the first step's sources, so only the first
+        # closure's tops are requested again.  The source is touched first so the
+        # request misses the fast path and really enters the publish transaction;
+        # that touch is why the baseline is taken inside the running process.
         for table in ("net_endpoints", "instances", "modules", "nets"):
+            advance_mtime(cwd / "top.sv", (cwd / "top.sv").read_text(encoding="utf-8"))
             with closing(sqlite3.connect(db)) as conn, conn:
                 conn.execute(f"""CREATE TRIGGER fail_publish BEFORE INSERT ON {table}
                                  BEGIN SELECT RAISE(ABORT, 'fixture publish failure'); END""")
             try:
-                expect_rollback(ALL_SOURCES, f"write failure on {table}",
-                                "fixture publish failure")
-                expect_rollback(SECOND_SOURCES, f"write failure on {table} for the second closure",
-                                "fixture publish failure")
+                with session(executable, cwd, db, ALL_SOURCES, ()) as port:
+                    before = snapshot_all(db)
+                    body = expect_query_error(port, db, GRAPH + "top_a", 500,
+                                             f"write failure on {table}")
+                    equal(body["error"], "query failed",
+                          f"write failure on {table}: the 500 body is the fallback")
+                    equal(snapshot_all(db), before,
+                          f"write failure on {table} rolls the whole publish back")
             finally:
                 with closing(sqlite3.connect(db)) as conn, conn:
                     conn.execute("DROP TRIGGER fail_publish")
-            equal(snapshot_all(db), committed,
-                  f"the {table} failure leaves the committed database")
             check_integrity(db, f"after the {table} failure")
+            # The committed graphs are still what the API serves once the
+            # trigger is gone and the fast path is current again.
+            with session(executable, cwd, db, ALL_SOURCES, FIRST_TOPS) as port:
+                for name, value in served.items():
+                    equal(graph(port, name), value,
+                          f"{name} is still served after the {table} failure")
 
-        # A source that fails to parse never reaches the publish transaction.
+        # A source that fails to parse never reaches the publish transaction: the
+        # request reports 422 and the last committed rows are still served.
         (cwd / "top.sv").write_text(TOP_B.replace("endmodule\n", "", 1), encoding="utf-8")
-        expect_rollback(ALL_SOURCES, "invalid RTL", str(cwd / "top.sv"))
+        with session(executable, cwd, db, ALL_SOURCES, ()) as port:
+            before = snapshot_all(db)
+            expect_query_error(port, db, GRAPH + "top_a", 422, "invalid RTL")
+            equal(snapshot_all(db), before, "invalid RTL rolls the publish back")
         write_sources(cwd, TOP_A + TOP_B)
 
-        with session(executable, cwd, db, ALL_SOURCES) as port:
+        with session(executable, cwd, db, ALL_SOURCES, FIRST_TOPS) as port:
             for name in ALL_MODULES:
                 equal(graph(port, name), served[name],
                       f"{name} is still served after the failed publishes")
@@ -603,15 +691,25 @@ def test_restart_sequences(executable):
         #    start must not collide on the (name, parameters) key of a module
         #    that A already published.
         growing = cwd / "growing.db"
-        publish(executable, cwd, growing, ("leaf.sv", "ring.sv", "top.sv"))
-        equal(published_modules(growing), ["leaf", "leaf_lib", "ring", "top_a", "top_b"],
+        # Step one names only three sources; the requests still reach leaf, ring
+        # and the two tops, because the file list is what start-up scans and the
+        # requests elaborate from it.
+        publish(executable, cwd, growing, ("leaf.sv", "ring.sv", "top.sv"), FIRST_TOPS)
+        equal(published_modules(growing), ["leaf", "ring", "top_a", "top_b"],
               "the first closure of the growing sequence")
+        # spare.sv is not in the first list, so its declaration is not indexed and
+        # no request can reach it: it is absent, not merely unpublished.
+        equal([row for row in declaration_rows(growing) if row[1] == "spare"], [],
+              "a source outside the first file list is not indexed")
         already = {name: module_sub_rows(growing, name)
                    for name in ("leaf", "ring", "top_a", "top_b")}
-        publish(executable, cwd, growing, ALL_SOURCES)
+        publish(executable, cwd, growing, ALL_SOURCES, FIRST_TOPS)
         check_integrity(growing, "growing sequence")
-        equal(published_modules(growing), sorted(set(ALL_MODULES) | {"top_a", "top_b"}),
+        equal(published_modules(growing), ALL_MODULES,
               "the growing sequence publishes the union")
+        equal(sorted(row[1] for row in declaration_rows(growing)),
+              ALL_INDEXED,
+              "the wider file list indexes the sources it adds")
         # Every module the first closure already published keeps exactly the
         # rows it had: publishing A+B must not double-insert a variant that A
         # published, which is what the UNIQUE(name, parameters) key would catch.
@@ -619,28 +717,28 @@ def test_restart_sequences(executable):
             equal(module_sub_rows(growing, name), rows,
                   f"{name} rows after the growing sequence")
         equal(module_parameters(growing, "leaf"), ["{}"], "the growing sequence leaves one leaf row")
-        with session(executable, cwd, growing, ALL_SOURCES) as port:
+        with session(executable, cwd, growing, ALL_SOURCES, FIRST_TOPS) as port:
             for name in ALL_MODULES:
                 check_no_residue(growing, port, name, "growing sequence")
 
         # 2) Publish A+B, then publish B only.  The second start must not break
         #    a foreign key while it drops the modules only A published.
         shrinking = cwd / "shrinking.db"
-        publish(executable, cwd, shrinking, ALL_SOURCES)
+        publish(executable, cwd, shrinking, ALL_SOURCES, FIRST_TOPS)
         equal(published_modules(shrinking), ALL_MODULES,
               "the first closure of the shrinking sequence")
         kept = {name: module_sub_rows(shrinking, name) for name in FIRST_ONLY}
         # Renaming top_a and widening top_b is what makes the second closure a
         # different analysis over the same files.
         write_sources(cwd, TOP_RENAMED + TOP_B_WIDE)
-        publish(executable, cwd, shrinking, SECOND_SOURCES)
+        publish(executable, cwd, shrinking, SECOND_SOURCES, SECOND_TOPS)
         check_integrity(shrinking, "shrinking sequence")
         equal(published_modules(shrinking), sorted(set(ALL_MODULES) | SECOND_ONLY),
               "the shrinking sequence keeps the modules it was not given")
         for name, rows in kept.items():
             equal(module_sub_rows(shrinking, name), rows,
                   f"{name} survives the shrinking sequence unchanged")
-        with session(executable, cwd, shrinking, SECOND_SOURCES) as port:
+        with session(executable, cwd, shrinking, SECOND_SOURCES, SECOND_TOPS) as port:
             for name in SECOND_MODULES:
                 check_no_residue(shrinking, port, name, "shrinking sequence")
             equal(sorted(named(graph(port, "top_b")["instances"], "top_b instances")),
@@ -662,9 +760,9 @@ def test_reparse_endpoints_removed(executable):
         cwd = Path(directory).resolve()
         write_sources(cwd, TOP_A + TOP_B)
         db = cwd / "project.db"
-        publish(executable, cwd, db, ALL_SOURCES)
+        publish(executable, cwd, db, ALL_SOURCES, FIRST_TOPS)
         committed = snapshot_all(db)
-        with session(executable, cwd, db, ALL_SOURCES) as port:
+        with session(executable, cwd, db, ALL_SOURCES, FIRST_TOPS) as port:
             for method, path, body in (("POST", "/api/reparse", None),
                                        ("POST", "/api/reparse/file",
                                         canonical({"path": "top.sv"}))):

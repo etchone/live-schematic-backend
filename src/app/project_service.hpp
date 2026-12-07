@@ -8,7 +8,6 @@
 #include <map>
 #include <memory>
 #include <mutex>
-#include <stdexcept>
 #include <string>
 #include <vector>
 
@@ -52,6 +51,26 @@ public:
                     const nlohmann::json& body);
 
 private:
+    // Every module-scoped request calls this first. It serves from the library
+    // when the variant is current (no write happens on that path) and otherwise
+    // parses the requested module as the top. An unreadable or unelaboratable
+    // project throws AnalysisError, which the REST layer maps to 422; an unknown
+    // module or parameter combination throws RequestError::not_found (404).
+    void ensure_published(const std::string& name,
+                          const std::map<std::string, std::string>& parameters);
+    // Elaborates `name` as the top, admitting the `-v` files its closure reaches,
+    // and publishes the variants and their input files in one transaction.
+    void parse(const std::string& name);
+    // The declaration file a parse must admit: the index first, then the
+    // in-memory `-v` texts, then the published row's source, because a module
+    // declared in a header never reaches the index. Empty when all three miss.
+    std::filesystem::path locate(const std::string& name) const;
+    // Re-reads a source from disk when its mtime moved since the cached snapshot.
+    static void refresh(SourceSnapshot& snapshot);
+
+    Filelist filelist_;
+    std::vector<SourceSnapshot> sources_;  // ordinary design units, in file-list order
+    std::vector<SourceSnapshot> library_;  // `-v` files, parsed only when a closure reaches them
     std::unique_ptr<Storage> storage_;
     mutable std::mutex mutex_;
 };

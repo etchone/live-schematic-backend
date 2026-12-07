@@ -1,8 +1,9 @@
 #include "storage/storage.hpp"
 
+#include "project/filelist.hpp"
+
 #include <algorithm>
 #include <charconv>
-#include <iostream>
 #include <map>
 #include <set>
 #include <stdexcept>
@@ -117,10 +118,15 @@ private:
 };
 
 // One current schema. Development databases are squashed rather than migrated:
-// any user_version other than 0 (new file) or 9 (this schema) is rejected.
+// any user_version other than 0 (new file) or 10 (this schema) is rejected.
+// Version 10 adds module_inputs: the files and mtimes one module variant was
+// computed from, which is what makes a request reparse an expired variant, and
+// analysis_config: the include environment and file sets behind the library. A
+// different configuration clears module_inputs, because those mtimes belong to
+// graphs computed under other macros.
 // Version 9 adds module_declarations, the start-up index of which source file
-// declares which module. from_library marks a `-v` file and is always 0 while
-// the scan only covers ordinary sources.
+// declares which module. from_library marks a `-v` file, which is indexed only
+// when a request closure reaches it; headers are never indexed.
 // Version 8 splits reset detection by kind and records block enables. A clock
 // domain now says whether its reset is asynchronous (an edge in the event list)
 // or synchronous (a structural reset inside the clocked body), which a sync
@@ -226,9 +232,9 @@ CREATE TABLE logic_block_members (
 CREATE UNIQUE INDEX logic_block_parent ON logic_block_members(member_id) WHERE kind = 'logic_block';
 CREATE INDEX logic_block_members_member ON logic_block_members(kind, member_id);
 -- Which module each ordinary source file declares, as the start-up scan found
--- it. A file reaches this table only through source_files, so deleting a file
--- cascades its declarations away. from_library marks a `-v` file and stays 0
--- while the scan covers ordinary sources only.
+-- it, plus the `-v` files a request closure has admitted. A file reaches this
+-- table only through source_files, so deleting a file cascades its declarations
+-- away. from_library marks a `-v` file; headers never reach this table.
 CREATE TABLE module_declarations (
     file_id INTEGER NOT NULL REFERENCES source_files(id) ON DELETE CASCADE,
     module_name TEXT NOT NULL,
@@ -236,6 +242,23 @@ CREATE TABLE module_declarations (
     PRIMARY KEY (module_name, file_id)
 );
 CREATE INDEX module_declarations_file ON module_declarations(file_id);
+-- The files that determined one module variant, with the mtime each had when it
+-- was analysed. A request only serves the variant while every row still matches
+-- the file on disk; a missing file counts as expired and triggers a reparse.
+CREATE TABLE module_inputs (
+    module_id INTEGER NOT NULL REFERENCES modules(id) ON DELETE CASCADE,
+    file_id INTEGER NOT NULL REFERENCES source_files(id) ON DELETE CASCADE,
+    mtime INTEGER NOT NULL,
+    PRIMARY KEY (module_id, file_id)
+);
+-- The configuration behind the library: include environment and the exact
+-- source file sets, in their original order and hashed. A different value
+-- clears module_inputs, so every variant re-analyses on its next request; the
+-- module rows are kept, because only a rescan may prune the accumulated library.
+CREATE TABLE analysis_config (
+    id INTEGER PRIMARY KEY CHECK (id = 1),
+    fingerprint TEXT NOT NULL
+);
 -- One opaque canvas document per module variant. Deliberately no foreign key:
 -- a layout must outlive the analysis rows it was drawn from, so it cannot be
 -- cascaded away when a variant disappears from a reparse. parameters is the
@@ -247,7 +270,7 @@ CREATE TABLE module_layouts (
     updated_at  INTEGER NOT NULL,
     PRIMARY KEY (module_name, parameters)
 );
-PRAGMA user_version = 9;
+PRAGMA user_version = 10;
 )sql";
 
 std::string utf8(const std::filesystem::path& path) {
@@ -290,6 +313,14 @@ std::map<std::string, Id> validate(const std::vector<SourceSnapshot>& sources,
         for (const auto& endpoint : module.endpoints) {
             if (!net_names.count(endpoint.net) || !instance_names.count(endpoint.instance)) {
                 throw std::runtime_error("unresolved connection in module " + module.name);
+            }
+        }
+        // Every published variant names the files it was computed from, so only
+        // a broken analysis can reach here without any.
+        if (module.inputs.empty()) throw std::runtime_error("module without input files: " + module.name);
+        for (const auto& input : module.inputs) {
+            if (!files.count(utf8(input))) {
+                throw std::runtime_error("module input is not a published source file: " + utf8(input));
             }
         }
     }
@@ -350,23 +381,61 @@ void Storage::publish(const std::vector<SourceSnapshot>& sources,
         if (!version_row.next()) throw std::runtime_error("SQLite schema version unavailable");
         version = version_row.number(0);
     }
-    // A new file has version 0 and gets the current schema; version 9 already
+    // A new file has version 0 and gets the current schema; version 10 already
     // has it. Anything else is an old or foreign database: refuse before the
     // first write so the transaction rolls back and the file is untouched.
-    if (version != 0 && version != 9) {
+    if (version != 0 && version != 10) {
         throw std::runtime_error("unsupported SQLite schema version: " + std::to_string(version) +
-                                 " (expected 9); delete the database and restart");
+                                 " (expected 10); delete the database and restart");
     }
     if (version == 0) sql(db, schema);
 
+    Statement upsert_file(db, R"sql(
+INSERT INTO source_files(path,mtime) VALUES(?1,?2)
+ON CONFLICT(path) DO UPDATE SET mtime = excluded.mtime
+)sql");
+    // The index grows; a declaration already present keeps its row and gets its
+    // origin refreshed, so a `-v` file admitted by a request becomes indexed
+    // without a second row.
+    Statement declared(db, R"sql(
+INSERT INTO module_declarations(file_id,module_name,from_library) VALUES(?1,?2,?3)
+ON CONFLICT(module_name,file_id) DO UPDATE SET from_library = excluded.from_library
+)sql");
+
+    // An upsert that takes its update branch reports no new row id, so the id is
+    // read back by path. The read's statement must be reset before the next
+    // step, or SQLite keeps it open and locks the table for writing.
+    std::map<std::string, Id> file_ids;
+    Statement find_file(db, "SELECT id FROM source_files WHERE path = ?1");
+    for (const auto& [path, mtime] : files) {
+        upsert_file.run(path, mtime);
+        find_file.bind(path);
+        if (!find_file.next()) throw std::runtime_error("source file upsert returned no row: " + path);
+        file_ids.emplace(path, find_file.number(0));
+        find_file.reset();
+    }
+    // Only the variants of files that were really analysed are indexed; a file
+    // that declares nothing adds no row.
+    for (const auto& declaration : declarations) {
+        const auto file = file_ids.at(utf8(declaration.file));
+        for (const auto& module : declaration.modules) {
+            declared.insert(file, module, declaration.from_library ? Id(1) : Id(0));
+        }
+    }
+    // The start-up publish stops here: it writes the schema, the source
+    // snapshots and the index, and leaves every existing module row (and its
+    // module_inputs) untouched.
+    if (modules.empty()) {
+        transaction.commit();
+        return;
+    }
     // Layouts are not part of the analysis: module_layouts has no foreign key
     // and is never read, rewritten, or pruned here. This is the point of the
     // table. Logic blocks are authored through REST only, so the analysis never
-    // produces them. They are captured by module variant and public name
-    // BEFORE the rows their members point at are dropped, and rebound by name
-    // after the new rows exist; old row ids are never reused. Capture is whole,
-    // not per module, because a block of one module may name an object of
-    // another one. On a new database both tables exist and are empty.
+    // produces them. They are captured by module variant and public name BEFORE
+    // the rows their members point at are dropped, and rebound by name after the
+    // new rows exist; old row ids are never reused. Capture is whole, not per
+    // module, because a block of one module may name an object of another one.
     sql(db, R"sql(
 CREATE TEMP TABLE logic_block_saved AS
     SELECT m.name AS module, m.parameters AS parameters, b.name AS name
@@ -382,16 +451,9 @@ CREATE TEMP TABLE logic_member_saved AS
     JOIN logic_blocks b ON b.id = k.logic_block_id
     JOIN modules m ON m.id = b.module_id;
 )sql");
-    Statement upsert_file(db, R"sql(
-INSERT INTO source_files(path,mtime) VALUES(?1,?2)
-ON CONFLICT(path) DO UPDATE SET mtime = excluded.mtime
-)sql");
     // A replaced variant gives up its id; the new row is inserted later and the
     // rebound logic blocks are linked to it then.
     Statement clear_module(db, "DELETE FROM modules WHERE id = ?1");
-    // A declaration keyed by (module_name, file_id) survives a republish
-    // unchanged, so it is inserted once and kept.
-    Statement declared(db, "INSERT OR IGNORE INTO module_declarations(file_id,module_name) VALUES(?1,?2)");
     Statement insert_module(db, R"sql(
 INSERT INTO modules(name,parameters,is_default,file_id,start_line,end_line) VALUES(?1,?2,?3,?4,?5,?6)
 )sql");
@@ -423,27 +485,8 @@ VALUES(?1,?2,?3,?4,?5,?6,NULLIF(?7,''))
 )sql");
     Statement insert_access(db, "INSERT INTO block_accesses(block_id,net_id,role) VALUES(?1,?2,?3)");
     Statement insert_enable(db, "INSERT INTO block_enables(block_id,net_id,ordinal) VALUES(?1,?2,?3)");
+    Statement insert_input(db, "INSERT INTO module_inputs(module_id,file_id,mtime) VALUES(?1,?2,?3)");
 
-    // An upsert that takes its update branch reports no new row id, so the id
-    // is read back by path. The read's statement must be reset before the next
-    // step, or SQLite keeps it open and locks the table for writing.
-    std::map<std::string, Id> file_ids;
-    Statement find_file(db, "SELECT id FROM source_files WHERE path = ?1");
-    for (const auto& [path, mtime] : files) {
-        upsert_file.run(path, mtime);
-        find_file.bind(path);
-        if (!find_file.next()) throw std::runtime_error("source file upsert returned no row: " + path);
-        file_ids.emplace(path, find_file.number(0));
-        find_file.reset();
-    }
-    // The start-up scan indexes every ordinary source, whether or not it
-    // declares a module: an empty set is a real result, not a missing one.
-    if (!declarations.empty()) {
-        for (const auto& declaration : declarations) {
-            const auto file = file_ids.at(utf8(declaration.file));
-            for (const auto& module : declaration.modules) declared.insert(file, module);
-        }
-    }
     // Every variant of this publish is replaced as a whole, in four passes:
     // look the existing rows up, delete all of them, insert all new rows, then
     // fill the sub-rows. No old and new row of the same variant may coexist,
@@ -527,6 +570,12 @@ VALUES(?1,?2,?3,?4,?5,?6,NULLIF(?7,''))
                 insert_enable.insert(blocks.at(block.name), nets.at(block.enables[ordinal]), Id(ordinal));
             }
         }
+        // The freshness record of this variant: the files and mtimes the graph
+        // was computed from. A reparse of another top does not touch it.
+        for (const auto& input : module.inputs) {
+            const auto path = utf8(input);
+            insert_input.insert(id, file_ids.at(path), files.at(path));
+        }
     }
     // Rebind saved logic blocks onto the new variant rows by (module name,
     // parameter mapping) and block name. Member rows are the only nesting
@@ -564,6 +613,78 @@ WHERE m.name = ?1 ORDER BY m.is_default DESC, m.id LIMIT 1
 )sql");
     query.bind(name);
     return query.next() ? range(query) : json(nullptr);
+}
+
+void Storage::set_configuration(const std::string& fingerprint) {
+    auto* db = db_.get();
+    Transaction write(db, "BEGIN IMMEDIATE");
+    std::string stored;
+    {
+        Statement query(db, "SELECT fingerprint FROM analysis_config WHERE id = 1");
+        if (query.next()) stored = query.text(0);
+    }
+    if (stored == fingerprint) {
+        write.commit();
+        return;
+    }
+    // The recorded mtimes belong to graphs computed under another include
+    // environment or file set. Clearing module_inputs is enough: a variant with
+    // no records is stale, so the next request for it re-analyses and writes its
+    // own records. Deleting module rows would drop the accumulated library that
+    // incremental publishing deliberately keeps.
+    sql(db, "DELETE FROM module_inputs");
+    Statement replace(db, R"sql(
+INSERT INTO analysis_config(id,fingerprint) VALUES(1,?1)
+ON CONFLICT(id) DO UPDATE SET fingerprint = excluded.fingerprint
+)sql");
+    replace.run(fingerprint);
+    write.commit();
+}
+
+Storage::VariantState Storage::variant_state(const std::string& name,
+                                             const std::map<std::string, std::string>& parameters) const {
+    // variant() throws QueryError for an unknown parameter name, exactly as a
+    // query does, so a freshness check rejects the same requests as a read.
+    const auto id = variant(name, parameters);
+    if (!id) return VariantState::absent;
+    return inputs_current(id) ? VariantState::current : VariantState::stale;
+}
+
+bool Storage::inputs_current(Id module) const {
+    // A variant the publish did not record inputs for cannot be trusted; only an
+    // interrupted or foreign database has one.
+    Statement query(db_.get(), R"sql(
+SELECT f.path,i.mtime FROM module_inputs i JOIN source_files f ON f.id = i.file_id
+WHERE i.module_id = ?1
+)sql");
+    query.bind(module);
+    bool recorded = false;
+    while (query.next()) {
+        recorded = true;
+        std::error_code error;
+        const auto mtime = std::filesystem::last_write_time(path_from_utf8(query.text(0)), error);
+        if (error || mtime.time_since_epoch().count() != query.number(1)) return false;
+    }
+    return recorded;
+}
+
+std::filesystem::path Storage::declaration_file(const std::string& name) const {
+    Statement query(db_.get(), R"sql(
+SELECT f.path FROM module_declarations d JOIN source_files f ON f.id = d.file_id
+WHERE d.module_name = ?1 ORDER BY f.path LIMIT 1
+)sql");
+    query.bind(name);
+    return query.next() ? path_from_utf8(query.text(0)) : std::filesystem::path{};
+}
+
+std::filesystem::path Storage::published_source_file(const std::string& name) const {
+    // The default variant comes first, exactly as module_source picks its row.
+    Statement query(db_.get(), R"sql(
+SELECT f.path FROM modules m JOIN source_files f ON f.id = m.file_id
+WHERE m.name = ?1 ORDER BY m.is_default DESC, m.id LIMIT 1
+)sql");
+    query.bind(name);
+    return query.next() ? path_from_utf8(query.text(0)) : std::filesystem::path{};
 }
 
 json Storage::instance_source(const std::string& module, const std::string& instance) const {
@@ -710,13 +831,6 @@ nlohmann::json Storage::layout(const std::string& name,
     const auto id = variant(name, parameters);
     if (!id) throw RequestError(RequestError::Kind::not_found, "module variant not found: " + name);
     return layout_document(id);
-}
-
-bool Storage::module_exists(const std::string& name,
-                            const std::map<std::string, std::string>& parameters) const {
-    // Throws QueryError for an unknown parameter name, exactly as a query does,
-    // so a write rejects the same parameter requests as a read.
-    return variant(name, parameters) != 0;
 }
 
 void Storage::write_layout(const std::string& module, const std::map<std::string, std::string>& parameters,

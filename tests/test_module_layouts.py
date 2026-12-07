@@ -30,7 +30,8 @@ from urllib.parse import quote, urlencode
 
 from test_logic_blocks import request
 from test_reparse import advance_mtime, restart
-from test_startup_query import equal, get, named, require, service, snapshot
+from test_startup_query import (SCHEMA_VERSION, equal, get, named, require, service,
+                                snapshot, warm)
 
 
 GRAPH = "/api/modules/"
@@ -129,7 +130,8 @@ def stored_parameters(db, module, parameters):
 
 def expect_version(db):
     with closing(sqlite3.connect(db.as_uri() + "?mode=ro", uri=True)) as conn:
-        equal(conn.execute("PRAGMA user_version").fetchone(), (9,), "SQLite schema version")
+        equal(conn.execute("PRAGMA user_version").fetchone(), (SCHEMA_VERSION,),
+              "SQLite schema version")
         equal(conn.execute("PRAGMA foreign_key_check").fetchall(), [], "SQLite foreign keys")
         columns = {row[1]: row for row in conn.execute("PRAGMA table_info(module_layouts)")}
         equal(set(columns), {"module_name", "parameters", "layout_json", "updated_at"},
@@ -611,6 +613,9 @@ def test_module_layouts(executable):
         sources = [top, leaf, manifest]
         untouched = source_state([leaf, manifest])
         with service(executable, cwd, manifest, db) as port:
+            # Start-up publishes nothing, so the two module variants and their
+            # documents are reached by requesting `top` first.
+            warm(port, "top")
             check_initial(port, db)
             check_round_trip(port, db)
             check_replace(port, db)
@@ -619,25 +624,31 @@ def test_module_layouts(executable):
             before_rows = write_documents(port, db)
             before_analysis = analysis_state(db)
 
-        # A restart over the unchanged disk must leave every document row and
-        # every analysed row exactly as they were.
+        # A restart plus a request over the unchanged disk must leave every
+        # document row and every analysed row exactly as they were.
         restart(executable, cwd, manifest, db,
-                lambda port: check_restart_keeps(port, db, before_rows, before_analysis))
+                lambda port: (warm(port, "top"),
+                              check_restart_keeps(port, db, before_rows, before_analysis)))
         # A second restart is still a no-op for layouts, updated_at included.
         restart(executable, cwd, manifest, db,
-                lambda port: equal(stored_rows(db), before_rows,
-                                   "a second restart leaves the documents unchanged"))
+                lambda port: (warm(port, "top"),
+                              equal(stored_rows(db), before_rows,
+                                    "a second request leaves the documents unchanged")))
         # The documents survive a delete that changes a graph and a restart.
         with service(executable, cwd, manifest, db) as port:
+            warm(port, "top")
             deleted = write_retirement_documents(port, db)
         advance_mtime(top, TOP_WITHOUT_NARROW)
         restart(executable, cwd, manifest, db,
-                lambda port: check_variant_survives_deletion(port, db, deleted))
+                lambda port: (warm(port, "top"),
+                              check_variant_survives_deletion(port, db, deleted)))
         advance_mtime(top, TOP)
         restart(executable, cwd, manifest, db,
-                lambda port: equal(stored_rows(db), deleted,
-                                   "restoring the source leaves the table unchanged"))
+                lambda port: (warm(port, "top"),
+                              equal(stored_rows(db), deleted,
+                                    "restoring the source leaves the table unchanged")))
         with service(executable, cwd, manifest, db) as port:
+            warm(port, "top")
             clear_documents(port, db)
             check_errors(port, db)
             check_payload_untouched(port, db, sources)

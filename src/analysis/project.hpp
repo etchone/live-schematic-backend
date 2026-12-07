@@ -2,10 +2,21 @@
 
 #include <filesystem>
 #include <map>
+#include <stdexcept>
 #include <string>
+#include <string_view>
 #include <vector>
 
 namespace live_schematic {
+
+// An RTL input that cannot be read or elaborated. A request that needs a parse
+// reports it as 422: the project files are the input, so the request itself is
+// not invalid. A start-up that hits one still fails, because no request can be
+// served from a project whose files cannot be read.
+class AnalysisError : public std::runtime_error {
+public:
+    using std::runtime_error::runtime_error;
+};
 
 struct SourceRange {
     std::filesystem::path file;
@@ -52,6 +63,10 @@ struct Module {
     std::vector<FunctionalBlock> blocks;
     std::vector<ClockDomain> domains;
     std::vector<BlockAccess> accesses;
+    // Every file this variant was computed from: its own source, the headers
+    // that source opened, and the same for each module it instantiates. They are
+    // recorded with their mtime so a later request can tell the variant is stale.
+    std::vector<std::filesystem::path> inputs;
 };
 
 struct SourceSnapshot {
@@ -67,18 +82,23 @@ struct AnalysisResult {
     std::vector<SourceSnapshot> headers;
 };
 
-// A source file and the modules it declares, as the start-up scan found them.
-// A file that declares nothing still has an entry: the scan covers every
-// ordinary source, not only those the analysis reached.
+// A source file and the modules it declares, as the start-up/request scan found
+// them. A file that declares nothing still has an entry: the scan covers every
+// ordinary source, not only those the analysis reached. A `-v` file reaches the
+// index only when a request closure admits it, and is then marked from_library.
 struct SourceDeclaration {
     std::filesystem::path file;
     std::vector<std::string> modules;
+    bool from_library = false;
 };
 
+// Elaborates exactly `top` and returns every module variant its closure
+// produces, so the caller can publish just that subgraph. Unknown instantiated
+// modules are tolerated; headers the design opens are reported back with the
+// exact text and mtime that produced the graph.
 AnalysisResult analyze_project(const std::vector<SourceSnapshot>& sources,
-                               const std::vector<SourceSnapshot>& headers,
+                               std::string_view top,
                                const std::vector<std::filesystem::path>& include_dirs,
-                               const std::vector<std::string>& defines,
-                               bool discover_headers);
+                               const std::vector<std::string>& defines);
 
 }  // namespace live_schematic

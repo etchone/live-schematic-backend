@@ -30,15 +30,43 @@ public:
 class Storage {
 public:
     explicit Storage(const std::filesystem::path& database);
-    // Publishes the analysis incrementally, in one transaction. A source file is
-    // upserted by path; each module variant in modules has its whole graph
-    // replaced and no other module is touched. Layouts and the logic blocks of
-    // the replaced variants are carried over by name. declarations is the
-    // start-up module scan of the ordinary sources; it is written in the same
-    // transaction and is only read back by the index, never by the analysis.
+    // Publishes in one transaction. A source file is upserted by path; each
+    // declared module is upserted into the declaration index with its origin
+    // flag; each module variant in `modules` has its whole graph replaced and no
+    // other module is touched. Layouts and the logic blocks of the replaced
+    // variants are carried over by name, and every written variant records its
+    // input files and their mtimes. An empty `modules` list is the start-up
+    // publish: only the schema, the source snapshots and the index are written,
+    // so existing module rows and their freshness records stay untouched.
     void publish(const std::vector<SourceSnapshot>& sources,
                  const std::vector<SourceDeclaration>& declarations,
                  const std::vector<Module>& modules);
+
+    // Whether a module variant can be served without a new analysis. current
+    // means it is in the library and every file recorded in module_inputs still
+    // has that mtime; a missing input file is stale, as the design requires.
+    enum class VariantState { absent, current, stale };
+    VariantState variant_state(const std::string& name,
+                               const std::map<std::string, std::string>& parameters = {}) const;
+    // The source file the declaration index says declares this module, ordered
+    // by path when a name is declared more than once; empty when no row exists.
+    // A module declared in a header has no index row, because headers are never
+    // scanned.
+    std::filesystem::path declaration_file(const std::string& name) const;
+    // The source file of the module's published row (its default variant first),
+    // or empty. This is the last resort for locating a module whose declaration
+    // is not in the index, e.g. one declared in a header that a closure published.
+    std::filesystem::path published_source_file(const std::string& name) const;
+
+    // Records the analysis configuration that produced the library: its include
+    // environment and exact file sets, serialized in their original order and
+    // hashed by the caller. When it differs from the stored one, every recorded
+    // module input is cleared. The graphs may have been computed under other
+    // macros, so their mtimes no longer mean anything; a variant without inputs
+    // is stale and re-analyses on its next request. The module rows themselves
+    // stay, because incremental publishing never prunes the accumulated library
+    // (decision 12) and a rescan is the only thing allowed to remove it.
+    void set_configuration(const std::string& fingerprint);
     nlohmann::json module(const std::string& name,
                           const std::map<std::string, std::string>& parameters = {}) const;
     nlohmann::json module_source(const std::string& name) const;
@@ -71,7 +99,6 @@ public:
     // as json null, because a variant without a document is a normal state.
     nlohmann::json layout(const std::string& module,
                           const std::map<std::string, std::string>& parameters = {}) const;
-    bool module_exists(const std::string& module, const std::map<std::string, std::string>& parameters) const;
     // Whole-document replacement. Throws the same QueryError as a query for an
     // unknown parameter name, and RequestError::not_found for an unknown module
     // variant; the caller checks existence before clearing.
@@ -83,6 +110,7 @@ private:
     using Id = sqlite3_int64;
 
     Id variant(const std::string& name, const std::map<std::string, std::string>& parameters) const;
+    bool inputs_current(Id module) const;
     nlohmann::json layout_document(Id module) const;
     Id logic_block_id(Id module, const std::string& key) const;
     Id logic_block_by_name(Id module, const std::string& name) const;

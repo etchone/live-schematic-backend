@@ -12,9 +12,9 @@ struct Filelist {
     std::vector<std::filesystem::path> sources;
     std::vector<std::filesystem::path> include_dirs;
     std::vector<std::string> defines;
-    // `-v` entries of the v list and of its includes: the library search list.
-    // This node still parses them as ordinary sources; only the startup module
-    // scan will one day leave them out.
+    // `-v` entries of the v list and of its includes: files that are parsed only
+    // when a request closure reaches a module they declare, and indexed only
+    // then. They are read at start-up so such a request can find them.
     std::vector<std::filesystem::path> library_sources;
 };
 

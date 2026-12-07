@@ -84,6 +84,11 @@ if(TARGET live-schematic-backend)
                 --executable $<TARGET_FILE:live-schematic-backend>)
     set_tests_properties(backend_module_declarations PROPERTIES TIMEOUT 120)
     add_test(
+        NAME backend_on_demand
+        COMMAND ${Python3_EXECUTABLE} ${CMAKE_CURRENT_SOURCE_DIR}/test_on_demand.py
+                --executable $<TARGET_FILE:live-schematic-backend>)
+    set_tests_properties(backend_on_demand PROPERTIES TIMEOUT 180)
+    add_test(
         NAME backend_incremental_publish
         COMMAND ${Python3_EXECUTABLE} ${CMAKE_CURRENT_SOURCE_DIR}/test_incremental_publish.py
                 --executable $<TARGET_FILE:live-schematic-backend>)

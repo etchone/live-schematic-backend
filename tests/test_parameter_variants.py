@@ -15,7 +15,7 @@ from urllib.parse import quote, urlencode
 from test_logic_blocks import request
 from test_reparse import advance_mtime, restart
 from test_signal_analysis import expect_version
-from test_startup_query import equal, get, named, raw_get, require, service, snapshot
+from test_startup_query import equal, get, named, raw_get, require, service, snapshot, warm
 
 
 LEAF = """module leaf #(
@@ -120,7 +120,7 @@ def check_module(graph, name, parameters, widths, context):
 
 
 def check_schema(db):
-    expect_version(db, 9)
+    expect_version(db)
     with closing(sqlite3.connect(db.as_uri() + "?mode=ro", uri=True)) as conn:
         for table, column, kind in (
             ("modules", "parameters", "TEXT"),
@@ -196,6 +196,13 @@ def instance_target(db, module, instance):
 
 
 def expect_failure(port, path, status, db, label):
+    """A rejected query: exact status, a diagnostic, and no database movement.
+
+    The status is part of the contract: 404 means the target or the variant is
+    not published, 400 means the parameter names or the combination are invalid,
+    and 422 means the analysis of an unparsed top could not be performed (a
+    module with a required parameter has no default variant to elaborate).
+    """
     before = snapshot(db)
     actual, data = fetch(port, path)
     equal(actual, status, f"{label}: GET {path} status ({data!r})")
@@ -272,7 +279,7 @@ def check_initial(port, db):
     # d) Failure responses are exact and leave the committed database untouched.
     expect_failure(port, module_url("absent"), 404, db, "unknown module")
     expect_failure(port, module_url("absent", W="4"), 404, db, "unknown module with parameters")
-    expect_failure(port, module_url("needs"), 404, db, "module without a default variant")
+    expect_failure(port, module_url("needs"), 422, db, "module without a default variant")
     expect_failure(port, module_url("missing_mod"), 404, db, "unbound target module")
     expect_failure(port, module_url("leaf", W="4", Z="1"), 400, db, "unknown parameter name")
     expect_failure(port, module_url("leaf", L="9"), 400, db, "localparam is not a parameter name")
@@ -468,27 +475,36 @@ def test_parameter_variants(executable):
         manifest.write_text("leaf.sv\ntop.sv\n", encoding="utf-8")
         db = cwd / "project.db"
         with service(executable, cwd, manifest, db) as port:
+            # Start-up publishes nothing, so `top` is requested first: its closure
+            # is what produces the three leaf variants this test is about.
+            warm(port, "top")
             check_initial(port, db)
             check_layouts(port, db)
             before_leaf = get(port, module_url("leaf"))
 
-        # A restart over the unchanged disk keeps every variant and document.
-        restart(executable, cwd, manifest, db,
-                lambda port: (check_rows_unchanged(
-                    db,
-                    {DEFAULT_JSON: {"variant": "default, redrawn"},
-                     NARROW_JSON: NARROW_NET_LAYOUT,
-                     TYPED_JSON: TYPED_NET_LAYOUT},
-                    INSTANCE_LAYOUT),
-                    equal(variants(db, "leaf"),
-                          ({DEFAULT_JSON, NARROW_JSON, TYPED_JSON}, [DEFAULT_JSON]),
-                          "a restart keeps exactly the published leaf variants")))
+        # A restart followed by a request over the unchanged disk keeps every
+        # variant and document.  The request is what publishes; the restart only
+        # makes it re-read the disk, which is unchanged here, so the fast path
+        # answers and nothing moves.
+        restart(executable, cwd, manifest, db, lambda port: (
+            warm(port, "top"),
+            check_rows_unchanged(
+                db,
+                {DEFAULT_JSON: {"variant": "default, redrawn"},
+                 NARROW_JSON: NARROW_NET_LAYOUT,
+                 TYPED_JSON: TYPED_NET_LAYOUT},
+                INSTANCE_LAYOUT),
+            equal(variants(db, "leaf"),
+                  ({DEFAULT_JSON, NARROW_JSON, TYPED_JSON}, [DEFAULT_JSON]),
+                  "a request after the restart keeps exactly the published leaf variants")))
 
         # Changing the instance's parameter publishes a new variant.  Only a
-        # restart can republish, so the edit and the restart are one step.
+        # request over the edited disk can republish, so the edit and the
+        # request are one step.
         advance_mtime(top_source, TOP_NARROW)
-        restart(executable, cwd, manifest, db,
-                lambda port: check_after_variant_change(port, db, before_leaf))
+        restart(executable, cwd, manifest, db, lambda port: (
+            warm(port, "top"),
+            check_after_variant_change(port, db, before_leaf)))
         check_schema(db)
         require(db.is_file(), "variant queries did not create the database")
 

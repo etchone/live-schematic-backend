@@ -12,7 +12,8 @@ import subprocess
 import tempfile
 
 from test_reparse import advance_mtime, restart
-from test_startup_query import check_source, equal, get, require, service, snapshot
+from test_startup_query import (check_source, equal, expect_error, get, require, service,
+                                snapshot, warm)
 
 
 MAIN = """`include "nested.svh"
@@ -49,6 +50,16 @@ MAIN_WITH_NEW = """`include "nested.svh"
 `include "new.svh"
 module top(input logic [`WIDTH-1:0] din, output logic [`WIDTH-1:0] dout);
     included_module u_inc(.x(din), .y(dout));
+    from_new_header u_new(.p());
+endmodule
+"""
+# Declaring a module in a header is not enough: only the closure's modules are
+# published, so a header that nothing instantiates contributes a snapshot and no
+# graph.  This variant proves exactly that, without an instantiation.
+MAIN_DECLARES_ONLY = """`include "nested.svh"
+`include "new.svh"
+module top(input logic [`WIDTH-1:0] din, output logic [`WIDTH-1:0] dout);
+    included_module u_inc(.x(din), .y(dout));
 endmodule
 """
 # This header only defines a macro used by a module in another file; it
@@ -64,6 +75,11 @@ SHARED_WIDTH = """`ifndef SHARED_WIDTH_SVH
 """
 SHARED_WIDTH_EDITED = SHARED_WIDTH.replace("`define SHARED_BITS 7", "`define SHARED_BITS 9")
 SHARED_WIDTH_SOURCE = """module shared_width(input logic [`SHARED_BITS-1:0] s);
+endmodule
+"""
+SHARED_WIDTH_HOLDER = """`include "shared_width.svh"
+module holder(input logic [`SHARED_BITS-1:0] h);
+    shared_width u_width(.s(h));
 endmodule
 """
 # The root includes b.svh before a.svh, so b effectively redefines a's WIDTH.
@@ -194,6 +210,9 @@ def test_preprocess(executable):
         write_manifest(manifest, b"+incdir+inc\r\n+define+USE_WIDE+WIDTH_VALUE=8\r\nsrc/main.sv\r\n")
         db = project / "project.db"
         with service(executable, project, manifest.relative_to(project), db) as port:
+            # Start-up only scans declarations; the first request of `top` is
+            # what opens the include chain and publishes the headers.
+            warm(port, "top")
             equal(width(port, "top", "din"), 8, "+define+ selects the wide branch")
             equal(width(port, "included_module", "x"), 8, "nested include width")
             graph = get(port, "/api/modules/included_module")
@@ -226,6 +245,7 @@ def test_preprocess(executable):
         advance_mtime(main, "// Slightly edited root file.\n" + MAIN)
 
         def header_edit(port):
+            warm(port, "top")
             equal(width(port, "top", "din"), 12,
                   "a restart republishes the edited header's width")
             equal(width(port, "included_module", "x"), 12,
@@ -242,6 +262,9 @@ def test_preprocess(executable):
         require(new_header.resolve() not in paths, "new header was published before referencing it")
 
         def before_reference(port):
+            # Nothing includes new.svh yet, so no request can reach it and the
+            # name stays unknown.
+            warm(port, "top")
             get(port, "/api/modules/from_new_header", expected_status=404)
 
         restart(executable, project, manifest.relative_to(project), db, before_reference)
@@ -254,6 +277,7 @@ def test_preprocess(executable):
             shutil.copyfile(header, reference / "inc" / header.name)
         (reference / "lists" / "project.f").write_bytes(b"+incdir+inc\n+define+USE_WIDE\nsrc/main.sv\n")
         with service(executable, reference, Path("lists/project.f"), reference / "ref.db") as ref_port:
+            warm(ref_port, "top")
             clean_paths, _ = source_rows(reference / "ref.db")
             get(ref_port, "/api/modules/from_new_header", expected_status=404)
         equal({path for path in clean_paths if path.parent == (reference / "inc").resolve()},
@@ -267,12 +291,16 @@ def test_preprocess(executable):
         write_manifest(manifest, b"+incdir+inc\n+define+USE_WIDE\nsrc/main.sv\n")
 
         def admits_new(port):
+            warm(port, "top")
             paths, files = source_rows(db)
             require(new_header.resolve() in paths,
                     f"the restart did not publish the new header: {sorted(paths)}")
             equal(width(port, "top", "din"), 12, "the restart keeps the root width")
             equal(files["from_new_header"], new_header.resolve(),
                   "the module defined in new.svh is published")
+            # A module declared in a header is not in the declaration index, but
+            # the closure published it, so a direct request answers from the
+            # database (contract D1: library row's source file locates it).
             equal(width(port, "from_new_header", "p"), 3,
                   "new.svh NEW_WIDTH drives its own module")
             check_source(get(port, "/api/modules/from_new_header/source"), db, new_header, 2, 3,
@@ -285,6 +313,7 @@ def test_preprocess(executable):
         write_source(new_header, NEW_HEADER_EDITED)
 
         def header_only_edit(port):
+            warm(port, "from_new_header")
             equal(width(port, "from_new_header", "p"), 6,
                   "the restart rereads the edited new.svh")
             equal(width(port, "top", "din"), 12,
@@ -298,6 +327,7 @@ def test_preprocess(executable):
         write_source(nested, "`include \"shared.svh\"\n`include \"outside.svh\"\n")
 
         def new_dependency(port):
+            warm(port, "top")
             paths, _ = source_rows(db)
             require(outside.resolve() in paths,
                     "the restart did not admit the new dependency")
@@ -316,11 +346,12 @@ def test_preprocess(executable):
         macro_header = macro_project / "inc" / "shared_width.svh"
         write_source(macro_header, SHARED_WIDTH)
         write_source(macro_user, "`include \"shared_width.svh\"\n" + SHARED_WIDTH_SOURCE)
-        write_source(macro_root, "`include \"shared_width.svh\"\nmodule holder(output logic [`SHARED_BITS-1:0] z);\nendmodule\n")
+        write_source(macro_root, SHARED_WIDTH_HOLDER)
         macro_manifest = macro_project / "macro.f"
         macro_manifest.write_text("+incdir+inc\n+define+WIDE_SHARED\nsrc/main.sv\nsrc/user.sv\n", encoding="utf-8")
         macro_db = macro_project / "macro.db"
         with service(executable, macro_project, Path("macro.f"), macro_db) as port:
+            warm(port, "shared_width", "holder")
             equal(width(port, "shared_width", "s"), 7,
                   "a type from a header defines another file's port")
             paths, _ = source_rows(macro_db)
@@ -329,8 +360,9 @@ def test_preprocess(executable):
         # although that module's own source did not change.
         write_source(macro_header, SHARED_WIDTH_EDITED)
         restart(executable, macro_project, Path("macro.f"), macro_db,
-                lambda port: equal(width(port, "shared_width", "s"), 9,
-                                   "the restart updates the other module's port from the header"))
+                lambda port: (warm(port, "shared_width"),
+                              equal(width(port, "shared_width", "s"), 9,
+                                    "the request updates the other module's port from the header")))
 
         # The included-but-uninstantiated header is admitted and queryable.
         # Current semantics: a header that only declares an uninstantiated module
@@ -341,17 +373,44 @@ def test_preprocess(executable):
         header_only = header_project / "inc" / "unused.svh"
         header_root = header_project / "src" / "main.sv"
         write_source(header_only, "module unused_definition(input logic a);\nendmodule\n")
-        write_source(header_root, "`include \"unused.svh\"\nmodule holder(output logic z);\nendmodule\n")
+        write_source(header_root, "`include \"unused.svh\"\n"
+                                 "module holder(input logic a);\n"
+                                 "    unused_definition u_unused(.a(a));\n"
+                                 "endmodule\n")
         (header_project / "header.f").write_text("+incdir+inc\nsrc/main.sv\n", encoding="utf-8")
         header_db = header_project / "header.db"
         with service(executable, header_project, Path("header.f"), header_db) as port:
+            warm(port, "holder")
             paths, files = source_rows(header_db)
             require(header_only.resolve() in paths,
                     f"included header was not admitted: {sorted(paths)}")
             equal(files["unused_definition"], header_only.resolve(),
                   "header-only module row points at the include file")
-            check_source(get(port, "/api/modules/unused_definition/source"), header_db, header_only, 1, 2,
-                         "uninstantiated module source lookup")
+            check_source(get(port, "/api/modules/unused_definition/source"), header_db,
+                         header_only, 1, 2, "header-declared module source lookup")
+        # An included header whose module the closure never instantiates is
+        # still published as a snapshot (a graph may point into it), but it
+        # produces no graph of its own: only the closure's modules are published.
+        # The header is not in the declaration index either, so a direct request
+        # has no published row to locate it and answers 404.
+        declared_only = header_project / "declared-only"
+        (declared_only / "src").mkdir(parents=True)
+        (declared_only / "inc").mkdir()
+        declared_header = declared_only / "inc" / "declared.svh"
+        declared_root = declared_only / "src" / "main.sv"
+        write_source(declared_header, "module declared_only(input logic a);\nendmodule\n")
+        write_source(declared_root, "`include \"declared.svh\"\n"
+                                    "module holder(input logic a);\nendmodule\n")
+        (declared_only / "declared.f").write_text("+incdir+inc\nsrc/main.sv\n", encoding="utf-8")
+        declared_db = declared_only / "declared.db"
+        with service(executable, declared_only, Path("declared.f"), declared_db) as port:
+            warm(port, "holder")
+            paths, files = source_rows(declared_db)
+            require(declared_header.resolve() in paths,
+                    f"the included header keeps its snapshot: {sorted(paths)}")
+            equal(files, {"holder": declared_root.resolve()},
+                  "only the closure's module has a published row")
+            get(port, "/api/modules/declared_only", expected_status=404)
 
         # Frozen invariant for the stale-header defect (lead confirmed it for the
         # design fix): a full reparse after both headers change on disk must see
@@ -370,6 +429,7 @@ def test_preprocess(executable):
         (iso / "isolation.f").write_text("+incdir+inc\nsrc/main.sv\n", encoding="utf-8")
         iso_db = iso / "isolation.db"
         with service(executable, iso, Path("isolation.f"), iso_db) as port:
+            warm(port, "top")
             equal(width(port, "top", "din"), 25, "isolation fixture baseline")
         write_source(iso_a, ISOLATION_A.replace("`define WIDTH 25", "`define WIDTH 22"))
         write_source(iso_b, ISOLATION_B.replace("`define WIDTH 33", "`define WIDTH 23"))
@@ -378,10 +438,12 @@ def test_preprocess(executable):
         # The invariant is equivalence with a clean startup, not a literal.
         expected = 23 if "`define WIDTH 33" in ISOLATION_B else 22
         with service(executable, iso, Path("isolation.f"), iso / "reference.db") as reference:
+            warm(reference, "top")
             clean = width(reference, "top", "din")
         note = []
 
         def isolated(port):
+            warm(port, "top")
             note.append(width(port, "top", "din"))
 
         restart(executable, iso, Path("isolation.f"), iso_db, isolated)
@@ -400,15 +462,21 @@ def test_preprocess(executable):
             require(f"bad-{index}.f:{line}:" in result.stderr,
                     f"missing location for {option}: {result.stderr!r}")
 
-        # Without +incdir+, the include cannot be resolved: the import fails
-        # before publishing, so no database is created.
+        # Without +incdir+, the include cannot be resolved.  The start-up scan
+        # only reads the text, so the start succeeds and the failure appears on
+        # the request that has to elaborate the file: 422, naming the include.
         no_options = project / "lists" / "no-options.f"
         no_options.write_text("src/main.sv\n", encoding="utf-8")
         db_without_options = project / "no-options.db"
-        result = run_server(executable, project, no_options.relative_to(project), db_without_options)
-        require(result.returncode > 0 and not db_without_options.exists(),
-                "missing include path must fail without creating a database")
-        require("main.sv:1:" in result.stderr, f"missing include diagnostics: {result.stderr!r}")
+        with service(executable, project, no_options.relative_to(project),
+                     db_without_options) as port:
+            body = expect_error(port, db_without_options, "/api/modules/top", 422,
+                                "an unresolvable include fails the elaboration")
+            require("main.sv:1:" in body["error"],
+                    f"missing include diagnostics must name the include: {body['error']!r}")
+            # The failed analysis published no module row and no header snapshot.
+            equal(source_rows(db_without_options)[1], {},
+                  "the failed analysis publishes no module")
 
         # +define+ accepts multiple names and NAME=VALUE forms, both of which
         # select the same guarded module port in separate runs.
@@ -428,6 +496,7 @@ def test_preprocess(executable):
             defines_manifest.write_text(f"{options}\nsrc/main.sv\n", encoding="utf-8")
             defines_db = defines / f"defines-{index}.db"
             with service(executable, defines, defines_manifest.relative_to(defines), defines_db) as port:
+                warm(port, "defined_port")
                 equal(width(port, "defined_port", "q"), 9, f"+define+ multiple values: {message}")
 
         # No define at all must take the other branch, so the assertion cannot
@@ -442,6 +511,7 @@ def test_preprocess(executable):
         (baseline_dir / "none.f").write_text("src/main.sv\n", encoding="utf-8")
         none_db = baseline_dir / "none.db"
         with service(executable, baseline_dir, Path("none.f"), none_db) as port:
+            warm(port, "defined_port")
             equal(width(port, "defined_port", "q"), 2, "undefined macro selects the narrow branch")
 
 

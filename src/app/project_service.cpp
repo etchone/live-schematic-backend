@@ -1,8 +1,11 @@
 #include "project_service.hpp"
 
-#include "project/filelist.hpp"
 #include "project/module_scan.hpp"
 
+#include <algorithm>
+#include <functional>
+#include <set>
+#include <string_view>
 #include <utility>
 
 namespace live_schematic {
@@ -10,64 +13,260 @@ namespace fs = std::filesystem;
 
 namespace {
 
-struct LoadedProject {
-    Filelist filelist;
-    // Every analysed source: the ordinary ones followed by the `-v` library
-    // ones, which this node still parses like any other. Publishing them keeps
-    // a `-v` module queryable.
-    std::vector<SourceSnapshot> sources;
-    // The start-up module scan. It covers ordinary sources only: a library
-    // file is indexed when a later node parses it on demand.
-    std::vector<SourceDeclaration> declarations;
-};
-
-LoadedProject load_project(const fs::path& filelist) {
-    auto options = load_project_filelist(filelist);
-    LoadedProject project{std::move(options), {}, {}};
-    auto& list = project.filelist;
-    project.sources.reserve(list.sources.size() + list.library_sources.size());
-    project.declarations.reserve(list.sources.size());
-    for (const auto& source : list.sources) {
-        project.sources.push_back(read_source_snapshot(source));
-        project.declarations.push_back({source, module_declarations(project.sources.back().text)});
+// The analysis is a function of the include environment and the exact file
+// sets, not only of file contents: the same text yields another graph under
+// other macros, and both `+define+` (a later value wins) and `+incdir+` (the
+// first matching header wins) are order sensitive. The four lists are therefore
+// serialized in their original order, never sorted; a separator keeps the
+// sections unambiguous.
+std::string configuration_fingerprint(const Filelist& filelist) {
+    std::string text;
+    for (const auto& dir : filelist.include_dirs) {
+        text += dir.generic_string();
+        text.push_back('\0');
     }
-    for (const auto& source : list.library_sources) project.sources.push_back(read_source_snapshot(source));
-    return project;
+    text.push_back('\n');
+    for (const auto& define : filelist.defines) {
+        text += define;
+        text.push_back('\0');
+    }
+    text.push_back('\n');
+    for (const auto& source : filelist.sources) {
+        text += source.generic_string();
+        text.push_back('\0');
+    }
+    text.push_back('\n');
+    for (const auto& source : filelist.library_sources) {
+        text += source.generic_string();
+        text.push_back('\0');
+    }
+    // A hash is stable for one runtime, and a changed build at worst invalidates
+    // the library once, which only makes it re-analyse.
+    return std::to_string(std::hash<std::string>{}(text));
 }
 
 }  // namespace
 
-ProjectService::ProjectService(fs::path filelist, fs::path database) {
-    // This node still parses the whole project at start-up and publishes every
-    // module variant, so the analysis admits any header it reaches.
-    auto project = load_project(filelist);
-    auto analysis = analyze_project(project.sources, {}, project.filelist.include_dirs,
-                                    project.filelist.defines, true);
-    std::vector<SourceSnapshot> published = std::move(project.sources);
-    published.insert(published.end(), analysis.headers.begin(), analysis.headers.end());
+ProjectService::ProjectService(fs::path filelist, fs::path database)
+    : filelist_(load_project_filelist(filelist)) {
+    // Start-up reads every source and scans the ordinary ones for declarations;
+    // it elaborates nothing, so a project whose RTL does not elaborate still
+    // starts and fails only on an input it cannot read.
+    std::vector<SourceDeclaration> declarations;
+    declarations.reserve(filelist_.sources.size());
+    for (const auto& file : filelist_.sources) {
+        sources_.push_back(read_source_snapshot(file));
+        declarations.push_back({file, module_declarations(sources_.back().text), false});
+    }
+    // `-v` files are held in memory for the -v lookup, but their snapshots and
+    // declarations are written only when a request closure admits them.
+    for (const auto& file : filelist_.library_sources) library_.push_back(read_source_snapshot(file));
     storage_ = std::make_unique<Storage>(database);
-    storage_->publish(published, project.declarations, std::move(analysis.modules));
+    // The empty module list is the start-up publish: schema, source snapshots and
+    // declaration index only. Module rows from earlier runs are kept as they are.
+    storage_->publish(sources_, declarations, {});
+    // A different include environment or file set invalidates the recorded
+    // freshness, so the next request for a variant analyses it again; the
+    // accumulated module rows are kept.
+    storage_->set_configuration(configuration_fingerprint(filelist_));
+}
+
+void ProjectService::ensure_published(const std::string& name,
+                                      const std::map<std::string, std::string>& parameters) {
+    using State = Storage::VariantState;
+    const auto state = storage_->variant_state(name, parameters);
+    if (state == State::current) return;
+    // A current default view proves the module's default closure is already
+    // published, because every successful parse publishes it. A top is always
+    // elaborated with its own default parameters (Slang's top API takes no
+    // overrides), so a reparse would produce exactly that closure again: a
+    // combination it does not contain is a 404 that is not retried (D2 ②).
+    if (state == State::absent && !parameters.empty() &&
+        storage_->variant_state(name, {}) == State::current) {
+        throw RequestError(RequestError::Kind::not_found, "module variant not found: " + name);
+    }
+    // Everything else needs a parse. locate() reports a module that is unknown to
+    // the index, the `-v` texts and the library as 404. A located but unreadable
+    // or unelaboratable project surfaces as AnalysisError, i.e. 422; that is also
+    // what a stale index row returns after its module was deleted from the file,
+    // since parsing the file then fails. Only a rescan can turn it back into 404.
+    parse(name);
+    // The closure of a top is deterministic, so a combination the reparse did
+    // not reproduce is a 404, not a stale answer. That covers a variant that
+    // stopped being produced (its row and old module_inputs are kept until the
+    // rescan node prunes it, contract 5.4) as well as a variant that is still
+    // stale because the reparse refreshed another variant only: an old graph is
+    // never served.
+    if (storage_->variant_state(name, parameters) != State::current) {
+        throw RequestError(RequestError::Kind::not_found, "module variant not found: " + name);
+    }
+}
+
+void ProjectService::parse(const std::string& name) {
+    const auto top = locate(name);
+    if (top.empty()) throw RequestError(RequestError::Kind::not_found, "module not found: " + name);
+    // Parsing is the only path that reads the disk again, so it is also where a
+    // changed file becomes visible.
+    for (auto& snapshot : sources_) refresh(snapshot);
+    std::vector<SourceSnapshot> design = sources_;
+    std::set<fs::path> admitted;
+    for (const auto& snapshot : sources_) admitted.insert(snapshot.file);
+    std::set<fs::path> library_files;
+    // A `-v` file joins the design only when the closure reaches a module it
+    // declares. The top's own file is admitted first.
+    const auto admit = [&](const fs::path& file) {
+        if (!admitted.insert(file).second) return false;
+        const auto found = std::ranges::find_if(library_, [&](const SourceSnapshot& item) {
+            return item.file == file;
+        });
+        if (found == library_.end()) return false;  // not a `-v` file: already a design unit
+        refresh(*found);
+        design.push_back(*found);
+        library_files.insert(file);
+        return true;
+    };
+    admit(top);
+    // Admit `-v` files until the closure closes: an unknown instantiated module
+    // may be declared in a library file that is not part of the design yet.
+    AnalysisResult analysis;
+    for (;;) {
+        try {
+            analysis = analyze_project(design, name, filelist_.include_dirs, filelist_.defines);
+        } catch (const AnalysisError& error) {
+            // A top whose declaration was removed fails Slang only by name
+            // ("'leaf' is not a valid top-level module"), so name the located
+            // file the 422 is about unless the diagnostic already does.
+            const auto located = top.string();
+            if (std::string_view(error.what()).find(located) != std::string_view::npos) throw;
+            throw AnalysisError(located + ": " + error.what());
+        }
+        std::set<std::string> published;
+        for (const auto& module : analysis.modules) published.insert(module.name);
+        bool added = false;
+        for (const auto& module : analysis.modules) {
+            for (const auto& instance : module.instances) {
+                if (instance.target.empty() || published.contains(instance.target)) continue;
+                const auto file = locate(instance.target);
+                if (!file.empty() && admit(file)) added = true;
+            }
+        }
+        if (!added) break;
+    }
+    // Complete each variant's dependency record: the analysis reported the
+    // variant's own source and include closure, and here the modules it
+    // instantiates contribute theirs, transitively. An instance whose target is
+    // not in the closure still depends on the file the index expects to declare
+    // it, so a change that makes the module appear expires the parent too.
+    using VariantKey = std::pair<std::string, std::map<std::string, std::string>>;
+    const auto variant_key = [](const Module& module) {
+        return VariantKey(module.name, module.parameters);
+    };
+    std::map<VariantKey, std::size_t> variants;
+    std::map<VariantKey, std::set<fs::path>> inputs;
+    std::set<fs::path> known_files;
+    for (const auto& snapshot : design) known_files.insert(snapshot.file);
+    for (const auto& snapshot : analysis.headers) known_files.insert(snapshot.file);
+    for (std::size_t index = 0; index < analysis.modules.size(); ++index) {
+        const auto& module = analysis.modules[index];
+        variants.emplace(variant_key(module), index);
+        inputs.emplace(variant_key(module), std::set<fs::path>(module.inputs.begin(), module.inputs.end()));
+    }
+    std::map<std::string, fs::path> located_files;
+    for (bool changed = true; changed;) {
+        changed = false;
+        for (const auto& module : analysis.modules) {
+            auto& files = inputs.at(variant_key(module));
+            for (const auto& instance : module.instances) {
+                if (instance.target.empty()) continue;
+                std::vector<fs::path> required;
+                const auto child = variants.find(VariantKey(instance.target, instance.parameters));
+                if (child != variants.end()) {
+                    const auto& nested = inputs.at(variant_key(analysis.modules[child->second]));
+                    for (const auto& path : nested) required.push_back(path);
+                } else {
+                    auto found = located_files.find(instance.target);
+                    if (found == located_files.end()) {
+                        found = located_files.emplace(instance.target, locate(instance.target)).first;
+                    }
+                    // A located file the publish will not write cannot be
+                    // recorded; it can only be one that is already unreadable.
+                    if (known_files.contains(found->second)) required.push_back(found->second);
+                }
+                for (const auto& path : required) changed = files.insert(path).second || changed;
+            }
+        }
+    }
+    for (auto& module : analysis.modules) {
+        const auto& files = inputs.at(variant_key(module));
+        module.inputs.assign(files.begin(), files.end());
+    }
+    // Publish the exact design units that were parsed. headers are published as
+    // source files because a graph may point into them, but only design units
+    // declare modules, so headers never enter the index.
+    std::vector<SourceDeclaration> declarations;
+    declarations.reserve(design.size());
+    for (const auto& snapshot : design) {
+        declarations.push_back({snapshot.file, module_declarations(snapshot.text),
+                                library_files.contains(snapshot.file)});
+    }
+    std::vector<SourceSnapshot> published = std::move(design);
+    published.insert(published.end(), analysis.headers.begin(), analysis.headers.end());
+    storage_->publish(published, declarations, analysis.modules);
+}
+
+fs::path ProjectService::locate(const std::string& name) const {
+    if (auto indexed = storage_->declaration_file(name); !indexed.empty()) return indexed;
+    // A `-v` file is indexed only after a closure admits it, so an unindexed
+    // module is looked up in the library texts held since start-up; the first
+    // path in order wins, matching the index's ordering.
+    std::vector<const SourceSnapshot*> matches;
+    for (const auto& snapshot : library_) {
+        const auto declarations = module_declarations(snapshot.text);
+        if (std::ranges::find(declarations, name) != declarations.end()) matches.push_back(&snapshot);
+    }
+    if (!matches.empty()) {
+        std::ranges::sort(matches, [](const SourceSnapshot* a, const SourceSnapshot* b) {
+            return a->file < b->file;
+        });
+        return matches.front()->file;
+    }
+    // A module declared in a header is never indexed. Its published row is the
+    // last record that can locate it, and it keeps the module reparseable after
+    // the header (or one of its includes) changed and the variant expired.
+    return storage_->published_source_file(name);
+}
+
+void ProjectService::refresh(SourceSnapshot& snapshot) {
+    std::error_code error;
+    const auto mtime = std::filesystem::last_write_time(snapshot.file, error);
+    if (!error && mtime == snapshot.mtime) return;
+    // A missing or unreadable file is an analysis input error, not a 404.
+    snapshot = read_source_snapshot(snapshot.file);
 }
 
 nlohmann::json ProjectService::module(const std::string& name,
                                       const std::map<std::string, std::string>& parameters) {
     std::lock_guard lock(mutex_);
+    ensure_published(name, parameters);
     return storage_->module(name, parameters);
 }
 
 nlohmann::json ProjectService::module_source(const std::string& name) {
     std::lock_guard lock(mutex_);
+    ensure_published(name, {});
     return storage_->module_source(name);
 }
 
 nlohmann::json ProjectService::instance_source(const std::string& module, const std::string& instance) {
     std::lock_guard lock(mutex_);
+    ensure_published(module, {});
     return storage_->instance_source(module, instance);
 }
 
 nlohmann::json ProjectService::logic_blocks(const std::string& module,
                                             const std::map<std::string, std::string>& parameters) {
     std::lock_guard lock(mutex_);
+    ensure_published(module, parameters);
     return storage_->logic_blocks(module, parameters);
 }
 
@@ -75,6 +274,7 @@ nlohmann::json ProjectService::create_logic_block(const std::string& module,
                                                   const std::map<std::string, std::string>& parameters,
                                                   const nlohmann::json& body) {
     std::lock_guard lock(mutex_);
+    ensure_published(module, parameters);
     return storage_->create_logic_block(module, parameters, body);
 }
 
@@ -82,6 +282,7 @@ void ProjectService::update_logic_block(const std::string& module,
                                         const std::map<std::string, std::string>& parameters,
                                         const std::string& block, const nlohmann::json& body) {
     std::lock_guard lock(mutex_);
+    ensure_published(module, parameters);
     storage_->update_logic_block(module, parameters, block, body);
 }
 
@@ -89,6 +290,7 @@ void ProjectService::delete_logic_block(const std::string& module,
                                         const std::map<std::string, std::string>& parameters,
                                         const std::string& block) {
     std::lock_guard lock(mutex_);
+    ensure_published(module, parameters);
     storage_->delete_logic_block(module, parameters, block);
 }
 
@@ -96,12 +298,14 @@ void ProjectService::set_logic_block_members(const std::string& module,
                                              const std::map<std::string, std::string>& parameters,
                                              const std::string& block, const nlohmann::json& body) {
     std::lock_guard lock(mutex_);
+    ensure_published(module, parameters);
     storage_->set_logic_block_members(module, parameters, block, body);
 }
 
 nlohmann::json ProjectService::get_layout(const std::string& module,
                                           const std::map<std::string, std::string>& parameters) {
     std::lock_guard lock(mutex_);
+    ensure_published(module, parameters);
     return storage_->layout(module, parameters);
 }
 
@@ -110,11 +314,8 @@ void ProjectService::put_layout(const std::string& module, const std::map<std::s
     std::lock_guard lock(mutex_);
     // The variant is resolved before the body is looked at, so clearing with a
     // null body still rejects an unknown module or variant. Only then does a
-    // non-null body have to be the document itself, i.e. a JSON object. The
-    // lookup runs once; the writer part below only needs the variant again.
-    if (!storage_->module_exists(module, parameters)) {
-        throw RequestError(RequestError::Kind::not_found, "module variant not found: " + module);
-    }
+    // non-null body have to be the document itself, i.e. a JSON object.
+    ensure_published(module, parameters);
     if (body.is_null()) storage_->clear_layout(module, parameters);
     else storage_->write_layout(module, parameters, body);
 }
