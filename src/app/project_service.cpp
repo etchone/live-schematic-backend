@@ -73,6 +73,67 @@ ProjectService::ProjectService(fs::path filelist, fs::path database)
     storage_->set_configuration(analysis_configuration(filelist_));
 }
 
+void ProjectService::rescan() {
+    std::lock_guard lock(mutex_);
+    // Every ordinary file the file list loaded is read again, whatever its
+    // mtime says: the index is an image of what the files declare now, not a
+    // delta. A file that is gone declares nothing and is not a failure, because
+    // a module may still be defined by a header or a macro branch, which is why
+    // removal needs the old ordinary declaration below and not only a fresh
+    // scan. A file that exists and cannot be read aborts the rescan before
+    // anything is written (422).
+    std::set<fs::path> changed;
+    // A file that is gone must not be admitted later as a `-v` file: it is no
+    // longer part of the project, and a stale library snapshot would fail the
+    // very requests the rescan just made analysable again.
+    std::set<fs::path> gone;
+    std::vector<SourceSnapshot> design;
+    std::vector<SourceDeclaration> ordinary;
+    design.reserve(filelist_.sources.size());
+    ordinary.reserve(filelist_.sources.size());
+    for (const auto& file : filelist_.sources) {
+        // fs::exists clears the error for a path it can prove absent, so this
+        // separates "the file is gone" from "the filesystem cannot answer":
+        // only the latter is a read failure.
+        std::error_code error;
+        if (!fs::exists(file, error)) {
+            if (error) throw AnalysisError(file.string() + ":1: cannot read RTL source");
+            gone.insert(file);
+            ordinary.push_back({file, {}, false});
+            continue;
+        }
+        auto fresh = read_source_snapshot(file);
+        const auto cached = std::ranges::find_if(sources_, [&](const SourceSnapshot& item) {
+            return item.file == file;
+        });
+        // A text that differs from the cached one expires every variant computed
+        // from it even behind an unchanged mtime; so does a file that is back
+        // after a rescan dropped it, whose old text is no longer known.
+        if (cached == sources_.end() || cached->text != fresh.text) changed.insert(file);
+        ordinary.push_back({file, module_declarations(fresh.text), false});
+        design.push_back(std::move(fresh));
+    }
+    // The library texts are not re-read and not parsed: they are held as read at
+    // start-up, and a name one of them still declares is untouched. A library
+    // file that shares its path with an ordinary file that is gone declares
+    // nothing either way, or its stale text would fail the very requests the
+    // rescan made analysable again; the change itself waits for the commit.
+    std::set<std::string> library;
+    for (const auto& snapshot : library_) {
+        if (gone.contains(snapshot.file)) continue;
+        const auto names = module_declarations(snapshot.text);
+        library.insert(names.begin(), names.end());
+    }
+    // Declarations this rescan saw for the first time are what the fast path
+    // cannot know about: a published instance may name one without a bound
+    // variant because it did not exist when its owner was analysed. The storage
+    // compares the rebuilt index against the old one inside the same
+    // transaction, so this needs no set of its own.
+    storage_->rescan(ordinary, library, changed);
+    std::erase_if(library_, [&](const SourceSnapshot& snapshot) { return gone.contains(snapshot.file); });
+    sources_ = std::move(design);
+}
+
 void ProjectService::ensure_published(const std::string& name,
                                       const std::map<std::string, std::string>& parameters) {
     using State = Storage::VariantState;

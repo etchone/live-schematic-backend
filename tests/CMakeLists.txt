@@ -93,4 +93,14 @@ if(TARGET live-schematic-backend)
         COMMAND ${Python3_EXECUTABLE} ${CMAKE_CURRENT_SOURCE_DIR}/test_incremental_publish.py
                 --executable $<TARGET_FILE:live-schematic-backend>)
     set_tests_properties(backend_incremental_publish PROPERTIES TIMEOUT 120)
+    add_test(
+        NAME backend_rescan
+        COMMAND ${Python3_EXECUTABLE} ${CMAKE_CURRENT_SOURCE_DIR}/test_rescan.py
+                --executable $<TARGET_FILE:live-schematic-backend>)
+    set_tests_properties(backend_rescan PROPERTIES TIMEOUT 300)
+    add_test(
+        NAME backend_struct_types
+        COMMAND ${Python3_EXECUTABLE} ${CMAKE_CURRENT_SOURCE_DIR}/test_struct_types.py
+                --executable $<TARGET_FILE:live-schematic-backend>)
+    set_tests_properties(backend_struct_types PROPERTIES TIMEOUT 180)
 endif()

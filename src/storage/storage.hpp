@@ -2,12 +2,15 @@
 
 #include "analysis/project.hpp"
 
+#include <filesystem>
 #include <map>
 #include <memory>
 #include <nlohmann/json.hpp>
+#include <set>
 #include <sqlite3.h>
 #include <stdexcept>
 #include <string>
+#include <vector>
 
 namespace live_schematic {
 
@@ -48,6 +51,30 @@ public:
     enum class VariantState { absent, current, stale };
     VariantState variant_state(const std::string& name,
                                const std::map<std::string, std::string>& parameters = {}) const;
+    // Removes what a rescan proved to be gone, in one transaction. `ordinary`
+    // is the rebuilt index: an entry for every ordinary file the file list
+    // loaded, with the declarations its current text has, or with none when the
+    // file no longer exists. `library` is every name a `-v` text declares and
+    // `expired` the files whose text changed behind an unchanged mtime.
+    //
+    // A module is removed only when the ordinary index attributed it to the very
+    // file that published it and no ordinary file declares the name any more, so
+    // a module that only a header or a macro produced has no such row and is
+    // never a candidate, a name that moved to another file keeps its data, and a
+    // library text that still declares a name keeps it. Removal drops every
+    // parameter variant and the cascade takes its instances, nets, ports,
+    // endpoints, clock domains, blocks, logic blocks, members and module_inputs;
+    // its layouts and source files stay. An instance that named a removed module
+    // is nulled by its foreign key, and an owner whose instance names a
+    // declaration no earlier index row had is expired, so its next request binds
+    // what the earlier analysis could not. An ordinary file gets exactly the
+    // index rows it declares now, including none; a `-v` row is never dropped,
+    // because the library answer stands until a start reads that file again.
+    // Each variant recorded against a file in `expired` loses its whole
+    // module_inputs record, so it re-analyses on its next request.
+    void rescan(const std::vector<SourceDeclaration>& ordinary,
+                const std::set<std::string>& library,
+                const std::set<std::filesystem::path>& expired);
     // The source file the declaration index says declares this module, ordered
     // by path when a name is declared more than once; empty when no row exists.
     // A module declared in a header has no index row, because headers are never

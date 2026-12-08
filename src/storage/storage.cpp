@@ -643,6 +643,94 @@ ON CONFLICT(id) DO UPDATE SET configuration = excluded.configuration
     write.commit();
 }
 
+void Storage::rescan(const std::vector<SourceDeclaration>& ordinary,
+                     const std::set<std::string>& library,
+                     const std::set<std::filesystem::path>& expired) {
+    auto* db = db_.get();
+    Transaction write(db, "BEGIN IMMEDIATE");
+    // One image of what the ordinary files declare now, keyed by the source
+    // file's path, which is how the declaration index names a file as well.
+    sql(db, "CREATE TEMP TABLE rescan_declared (path TEXT NOT NULL, module_name TEXT NOT NULL)");
+    {
+        Statement declared(db, "INSERT INTO rescan_declared(path,module_name) VALUES(?1,?2)");
+        for (const auto& file : ordinary) {
+            for (const auto& name : file.modules) declared.run(utf8(file.file), name);
+        }
+    }
+    // A module is a candidate for removal when the ordinary index attributed it
+    // to the file that published it and no ordinary file declares the name any
+    // more. A module is its name, not a (file, name) pair: a declaration that
+    // moved to another file was located again by this scan and keeps every row.
+    // A module that only a header or a macro produced has no ordinary index row
+    // and is never a candidate, and a `-v` text that still declares the name
+    // keeps it, because the library answer stands until a start reads the file
+    // again.
+    sql(db, R"sql(
+CREATE TEMP TABLE rescan_gone (name TEXT PRIMARY KEY);
+INSERT INTO rescan_gone(name)
+SELECT DISTINCT d.module_name
+FROM module_declarations d
+JOIN modules m ON m.name = d.module_name AND m.file_id = d.file_id
+WHERE d.from_library = 0
+  AND NOT EXISTS (SELECT 1 FROM rescan_declared n
+                  WHERE n.module_name = d.module_name);
+)sql");
+    {
+        Statement keep(db, "DELETE FROM rescan_gone WHERE name = ?1");
+        for (const auto& name : library) keep.insert(name);
+    }
+    // A module proved gone loses every parameter variant, and the foreign keys
+    // take its instances, nets, ports, endpoints, clock domains, blocks, logic
+    // blocks, members and module_inputs with them. Its layouts and its source
+    // files stay: neither is part of the analysis.
+    sql(db, "DELETE FROM modules WHERE name IN (SELECT name FROM rescan_gone)");
+    // A declaration this rescan is the first to see was unknown when the
+    // instances that name it were analysed, so their owner graphs have to be
+    // computed again; publishing binds every instance whose target is published,
+    // so an owner that was current is never expired here. A file whose text
+    // changed behind an unchanged mtime is the other case: a variant's freshness
+    // is one record over all its files, so a change expires the owner's whole
+    // record. Both delete records of owners, never a single row of one.
+    sql(db, "CREATE TEMP TABLE rescan_owners (module_id INTEGER PRIMARY KEY)");
+    sql(db, R"sql(
+INSERT OR IGNORE INTO rescan_owners(module_id)
+SELECT DISTINCT i.module_id
+FROM instances i JOIN module_inputs m ON m.module_id = i.module_id
+WHERE i.target_module_id IS NULL
+  AND i.target_module_name IN (SELECT n.module_name FROM rescan_declared n
+                               EXCEPT SELECT d.module_name FROM module_declarations d)
+)sql");
+    // A text that changed behind an unchanged mtime left every variant computed
+    // from it stale without moving any mtime. The path is matched in SQL by name
+    // rather than carried out of a read: a column value is only valid while its
+    // statement holds that result row.
+    {
+        Statement owners(db, R"sql(
+INSERT OR IGNORE INTO rescan_owners(module_id)
+SELECT DISTINCT i.module_id
+FROM module_inputs i JOIN source_files f ON f.id = i.file_id
+WHERE f.path = ?1
+)sql");
+        for (const auto& file : expired) owners.run(utf8(file));
+    }
+    sql(db, "DELETE FROM module_inputs WHERE module_id IN (SELECT module_id FROM rescan_owners)");
+    // The index is rebuilt, not merged. An ordinary file states exactly what it
+    // declares now, so its earlier rows are dropped even when its mtime never
+    // moved, and a file that left the list states nothing. A `-v` row records
+    // what a request closure admitted from a library file and is never dropped
+    // here; if the very same declaration is ordinary now, the ordinary scan
+    // wins instead of colliding with the row that is already there.
+    sql(db, "DELETE FROM module_declarations WHERE from_library = 0");
+    sql(db, R"sql(
+INSERT INTO module_declarations(file_id,module_name,from_library)
+SELECT f.id,n.module_name,0
+FROM rescan_declared n JOIN source_files f ON f.path = n.path
+ON CONFLICT(module_name,file_id) DO UPDATE SET from_library = 0
+)sql");
+    sql(db, "DROP TABLE rescan_declared; DROP TABLE rescan_gone; DROP TABLE rescan_owners");
+    write.commit();
+}
+
 Storage::VariantState Storage::variant_state(const std::string& name,
                                              const std::map<std::string, std::string>& parameters) const {
     // variant() throws QueryError for an unknown parameter name, exactly as a

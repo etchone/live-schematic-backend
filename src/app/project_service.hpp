@@ -8,6 +8,7 @@
 #include <map>
 #include <memory>
 #include <mutex>
+#include <set>
 #include <string>
 #include <vector>
 
@@ -16,6 +17,17 @@ namespace live_schematic {
 class ProjectService {
 public:
     ProjectService(std::filesystem::path filelist, std::filesystem::path database);
+
+    // Re-reads every ordinary source the file list loaded, rebuilds the ordinary
+    // declaration index exactly and removes the modules a rescan proves gone.
+    // The `-v` files and the file list are not re-read: a change to either waits
+    // for the next start. All of it is one transaction, and the in-memory
+    // snapshots switch only after it commits, so a failed rescan (422 for an
+    // unreadable source, 500 for a failed write) leaves the service exactly as
+    // it was and keeps serving the committed graphs. A file that is missing is
+    // zero declarations rather than a failure; one that exists and cannot be
+    // read is the 422.
+    void rescan();
 
     nlohmann::json module(const std::string& name,
                           const std::map<std::string, std::string>& parameters = {});

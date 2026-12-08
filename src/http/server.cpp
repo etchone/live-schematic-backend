@@ -208,6 +208,13 @@ void serve(ProjectService& service, std::uint16_t port) {
             return error_response(response, error, "request failed");
         }
     });
+    // A rescan is a parameterless request: it re-reads what the file list
+    // loaded and rebuilds the ordinary index, so the body says nothing and is
+    // ignored.
+    Rest::Routes::Post(router, "/api/rescan",
+                       [&service](const Rest::Request&, Http::ResponseWriter response) {
+        return no_body_route(response, [&service] { service.rescan(); });
+    });
     Tcp::Listener listener(Address("127.0.0.1", Pistache::Port(port)));
     listener.init(1);
     listener.setHandler(router.handler());
