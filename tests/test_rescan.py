@@ -883,6 +883,88 @@ endmodule
             check_integrity(db, "D: variants")
 
 
+def check_evidence(executable):
+    """G/E: the two kinds of non-ordinary evidence that keep a name alive.
+
+    The removal rule needs positive evidence of the absence of a declaration.
+    Both cases below remove the ordinary index row and still must not prune,
+    because the name is still declared somewhere this rescan can see: in the
+    in-memory `-v` text, or not at all, in which case the module that had an
+    unbindable instance must be re-analysed when the declaration appears.
+    """
+    with tempfile.TemporaryDirectory(prefix="live-schematic-rescan-evidence-") as directory:
+        cwd = Path(directory).resolve()
+        (cwd / "lib").mkdir()
+        # The `-v` file declares `shared_mod` again, with another body: the
+        # library text stands until a start reads the file, so the ordinary
+        # declaration can leave the index without the module leaving the library.
+        (cwd / "lib" / "lib.sv").write_text(
+            "module shared_mod(input logic d, output logic q);\n    assign q = ~d;\nendmodule\n",
+            encoding="utf-8")
+        (cwd / "ord.sv").write_text(
+            "module shared_mod(input logic d, output logic q);\n    assign q = d;\nendmodule\n"
+            "module other_mod(input logic d, output logic q);\n    assign q = d;\nendmodule\n",
+            encoding="utf-8")
+        # `late_mod` is instantiated before anything declares it, which is the
+        # one case the fast path cannot know about.
+        (cwd / "user.sv").write_text(
+            "module user_top(input logic d, output logic q);\n"
+            "    late_mod u_late(.d(d), .q(q));\nendmodule\n", encoding="utf-8")
+        (cwd / "late.sv").write_text("// late_mod is not declared here yet.\n", encoding="utf-8")
+        manifest = cwd / "project.f"
+        manifest.write_text("ord.sv\nuser.sv\nlate.sv\n-vlib/lib.sv\n", encoding="utf-8")
+        db = cwd / "project.db"
+        with service(executable, cwd, manifest, db) as port:
+            publish(port, "shared_mod", "user_top")
+            equal(module_present(db, "shared_mod"), 1,
+                  "G: the module is published from its ordinary declaration")
+            equal([row for row in declaration_rows(db) if row[1] == "shared_mod"],
+                  [(cwd / "ord.sv", "shared_mod", 0)],
+                  "G: only the ordinary declaration is indexed before the rescan")
+            # `late_mod` cannot be bound: nothing declared it when `user_top` was
+            # analysed, so the instance names a target with no variant.
+            equal(query(db, "SELECT name, target_module_name, target_module_id FROM instances "
+                            "WHERE target_module_name = 'late_mod'"),
+                  [("u_late", "late_mod", None)],
+                  "G: the unbound instance is recorded by name")
+            unbound = query(db, "SELECT module_id FROM module_inputs i JOIN modules m "
+                                "ON m.id = i.module_id WHERE m.name = 'user_top' ORDER BY module_id")
+            require(unbound, "G: user_top must have a dependency record")
+
+            # The ordinary declaration of `shared_mod` is removed, but the `-v`
+            # text still declares the name, so the module keeps every row.
+            paths_text = (cwd / "ord.sv").read_text(encoding="utf-8").replace(
+                "module shared_mod(input logic d, output logic q);\n    assign q = d;\nendmodule\n",
+                "")
+            require("shared_mod" not in paths_text, "G: the fixture really removed the declaration")
+            advance_mtime(cwd / "ord.sv", paths_text)
+            # `late_mod` appears, which is a declaration this rescan is the first
+            # to see.
+            advance_mtime(cwd / "late.sv",
+                          "module late_mod(input logic d, output logic q);\n    assign q = d;\nendmodule\n")
+            rescan(port, "G: the rescan after both edits")
+            equal([row for row in declaration_rows(db) if row[1] == "shared_mod"], [],
+                  "G: the ordinary declaration left the index")
+            equal(module_present(db, "shared_mod"), 1,
+                  "G: the `-v` text still declares the name, so the module is kept")
+            equal([row for row in declaration_rows(db) if row[1] == "late_mod"],
+                  [(cwd / "late.sv", "late_mod", 0)],
+                  "G: the newly declared module is indexed")
+            # The owner of the unbound instance had to be expired: its record is
+            # gone, so its next request re-analyses and binds what was missing.
+            equal([row for row in module_inputs(db) if row[0] == "user_top"], [],
+                  "G: the owner of a newly declared module loses its dependency record")
+            equal(get(port, module_url("user_top"))["name"], "user_top",
+                  "G: the owner still answers")
+            equal(query(db, "SELECT i.target_module_id IS NOT NULL FROM instances i "
+                            "JOIN modules m ON m.id = i.module_id WHERE m.name = 'user_top'"),
+                  [(1,)], "G: the re-analysed owner binds the module that appeared")
+            equal(sorted(published_modules(db)),
+                  ["late_mod", "shared_mod", "user_top"],
+                  "G: no module was pruned and the new one was published")
+            check_integrity(db, "G: evidence")
+
+
 def check_missing_file(executable):
     """H/E: a missing ordinary file is zero declarations; others keep working."""
     with tempfile.TemporaryDirectory(prefix="live-schematic-rescan-missing-") as directory:
@@ -1161,6 +1243,7 @@ def main():
     check_preserved_text(executable)
     check_moves(executable)
     check_variants(executable)
+    check_evidence(executable)
     check_missing_file(executable)
     check_read_failure(executable)
     check_rollback(executable)
