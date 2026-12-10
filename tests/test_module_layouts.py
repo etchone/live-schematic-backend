@@ -15,6 +15,11 @@ after a rejected request.  The point of the node is the core check: a parameter
 variant that disappears when its instance is deleted keeps its document in the
 table, and reads back verbatim once the instance returns.
 
+The size checks cover the whole-document path end to end: a document of at
+least 1 MiB is stored and served back through both read paths and through the
+SQLite text, while a body over the provisional 16 MiB request limit is rejected
+with 413 before any row can move.
+
 Run directly or under CTest; ``test_module_layouts`` registers it.
 """
 from __future__ import annotations
@@ -22,6 +27,7 @@ from __future__ import annotations
 import argparse
 from contextlib import closing
 import hashlib
+from http.client import HTTPConnection
 import json
 from pathlib import Path
 import sqlite3
@@ -90,6 +96,20 @@ DOCUMENT = {
 REPLACEMENT = {"kind": "replacement", "nodes": [], "note": "the old fields must not survive"}
 THIRD = {"version": "one", "arrays": [[], {}, [{}]], "unicode": "布局"}
 WHITE_SPACE_DOCUMENT = {"  spaced  ": {"inner": "\tvalue\n"}, "": {"empty key": 1}}
+
+MIB = 1024 * 1024
+# The provisional whole-request ceiling.  Pistache may reject an over-limit body
+# before the route runs, so the tests below check the status and a nonempty
+# diagnostic only, not the JSON error shape that routed 4xx responses use.
+REQUEST_LIMIT = 16 * MIB
+# The normal-path fixture is one 1 MiB string member, so its JSON encoding is
+# comfortably over 1 MiB while staying cheap to send, store, and compare.
+LARGE_DOCUMENT = {
+    "version": 4,
+    "payload": "0123456789abcdef" * (MIB // 16),
+    "nodes": [{"id": "u_wide", "at": [10, 20]}],
+    "title": "大文档",
+}
 
 
 def url(name, parameters=None, suffix=""):
@@ -179,6 +199,43 @@ def put_ok(port, name, parameters, document):
     # A successful write never echoes the document back.
     equal(data, {"status": "ok"}, f"PUT {layout_url(name, parameters)} response body")
     return data
+
+
+def put_text(port, name, parameters, text):
+    """PUT the exact request text; returns (status, raw response bytes).
+
+    An over-limit body can be refused by Pistache before the route runs, and
+    that response is plain text, so it cannot go through ``request`` which
+    insists on a JSON object.
+    """
+    with closing(HTTPConnection("127.0.0.1", port, timeout=60)) as conn:
+        conn.request("PUT", layout_url(name, parameters), body=text,
+                     headers={"Content-Type": "application/json"})
+        response = conn.getresponse()
+        return response.status, response.read()
+
+
+def rejection_diagnostic(raw, context):
+    """Require a nonempty diagnostic, accepting either plain text or JSON.
+
+    A routed error answers ``{"error": "..."}``; a parser-level rejection is
+    plain text such as ``Request exceeded maximum buffer size``.  Both satisfy
+    the contract as long as the body actually says something.
+    """
+    require(raw, f"{context}: the rejection must carry a diagnostic body")
+    text = raw.decode("utf-8", errors="replace").strip()
+    require(text, f"{context}: the rejection diagnostic is blank")
+    try:
+        decoded = json.loads(raw)
+    except json.JSONDecodeError:
+        return text
+    if isinstance(decoded, dict) and "error" in decoded:
+        require(isinstance(decoded["error"], str) and decoded["error"].strip(),
+                f"{context}: missing JSON error diagnostic in {decoded!r}")
+        return decoded["error"]
+    require(decoded not in (None, "", [], {}),
+            f"{context}: the JSON rejection body is empty: {decoded!r}")
+    return text
 
 
 def expect_rejected(port, db, name, parameters, body, status, label):
@@ -559,7 +616,63 @@ def check_errors(port, db):
           "W=4 still reads its document after the errors")
     put_ok(port, "top", None, None)
     put_ok(port, "leaf", NARROW_LEAF, None)
-    equal(stored_rows(db), [], "the table is empty before the payload checks")
+    equal(stored_rows(db), [], "the table is empty before the size checks")
+
+
+def check_large_document(port, db):
+    """Contract size: a >=1 MiB document round-trips; an over-limit body is 413.
+
+    The over-limit baseline is a database that already holds the large document,
+    so "unchanged" covers a real wide row rather than an empty table.  The
+    oversized body is about 16 MiB, which is the provisional request ceiling plus
+    a few thousand bytes; the normal-path body stays near 1 MiB to keep the test
+    cheap.
+    """
+    equal(stored_rows(db), [], "the large-document check starts from no document")
+    document_text = json.dumps(LARGE_DOCUMENT)
+    document_bytes = len(document_text.encode("utf-8"))
+    require(document_bytes >= MIB,
+            f"the large fixture must encode to at least 1 MiB, got {document_bytes} bytes")
+    put_ok(port, "top", None, LARGE_DOCUMENT)
+    # Both read paths return the entire document, not a truncated or normalized one.
+    equal(read_document(port, "top"), LARGE_DOCUMENT,
+          "GET layout returns the large document")
+    equal(module_layout(port, "top"), LARGE_DOCUMENT,
+          "the graph layout returns the large document")
+    # The dedicated row's text is the same document and is itself at least 1 MiB.
+    rows = query(db, "SELECT layout_json FROM module_layouts "
+                     "WHERE module_name = 'top' AND parameters = ?", (TOP_JSON,))
+    equal(len(rows), 1, "the large document is exactly one row")
+    stored_text = rows[0][0]
+    stored_bytes = len(stored_text.encode("utf-8"))
+    require(stored_bytes >= MIB,
+            f"the stored layout text is only {stored_bytes} bytes")
+    equal(json.loads(stored_text), LARGE_DOCUMENT,
+          "the stored SQLite text decodes to the large document")
+    equal(stored_documents(db), {("top", TOP_JSON): LARGE_DOCUMENT},
+          "the whole layout table holds exactly the large document")
+
+    before_rows = stored_rows(db)
+    before = snapshot(db)
+    over_limit = '{"pad":"' + "x" * (REQUEST_LIMIT + 4096) + '"}'
+    require(len(over_limit.encode("utf-8")) > REQUEST_LIMIT,
+            "the over-limit fixture must exceed the request ceiling")
+    status, raw = put_text(port, "top", None, over_limit)
+    equal(status, 413, f"an over-limit layout body must be rejected ({raw[:200]!r})")
+    rejection_diagnostic(raw, "the over-limit layout write")
+    # A body Pistache rejects before routing must not reach the service: the
+    # complete dump and every layout row stay exactly as they were.
+    equal(stored_rows(db), before_rows, "an over-limit write changes no layout row")
+    equal(snapshot(db), before, "an over-limit write changes no database row")
+    # The large document is still served from both paths after the rejection.
+    equal(read_document(port, "top"), LARGE_DOCUMENT,
+          "the large document survives the over-limit write")
+    equal(module_layout(port, "top"), LARGE_DOCUMENT,
+          "the graph layout survives the over-limit write")
+    equal(stored_documents(db), {("top", TOP_JSON): LARGE_DOCUMENT},
+          "the layout table is still exactly the large document")
+    put_ok(port, "top", None, None)
+    equal(stored_rows(db), [], "the large-document check leaves the table empty")
 
 
 def check_payload_untouched(port, db, sources):
@@ -651,6 +764,7 @@ def test_module_layouts(executable):
             warm(port, "top")
             clear_documents(port, db)
             check_errors(port, db)
+            check_large_document(port, db)
             check_payload_untouched(port, db, sources)
             expect_version(db)
         require(db.is_file(), "the layout API calls did not create the database")

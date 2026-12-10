@@ -2,6 +2,7 @@
 #include "app/project_service.hpp"
 #include "project/filelist.hpp"
 
+#include <cstddef>
 #include <exception>
 #include <iostream>
 #include <map>
@@ -15,6 +16,12 @@ namespace {
 
 using namespace Pistache;
 using nlohmann::json;
+
+// Pistache parses requests and rejects an oversized one before any route runs.
+// Its default 4096-byte cap cannot hold a canvas document, so the handler gets
+// an explicit MiB-scale cap. The parser bounds the whole buffered request
+// (headers plus body), so a body just under this value fits.
+constexpr std::size_t max_request_bytes = 16 * 1024 * 1024;
 
 Rest::Route::Result respond(Http::ResponseWriter& response, Http::Code code, const json& body) {
     response.send(code, body.dump(-1, ' ', false, json::error_handler_t::replace), MIME(Application, Json));
@@ -217,7 +224,11 @@ void serve(ProjectService& service, std::uint16_t port) {
     });
     Tcp::Listener listener(Address("127.0.0.1", Pistache::Port(port)));
     listener.init(1);
-    listener.setHandler(router.handler());
+    // The handler creates one request parser per accepted connection, so the
+    // limit must be set on the retained handler before the listener runs.
+    const auto handler = router.handler();
+    handler->setMaxRequestSize(max_request_bytes);
+    listener.setHandler(handler);
     listener.bind();
     const auto bound_port = static_cast<std::uint16_t>(listener.getPort());
     if (bound_port == 0) throw std::runtime_error("unable to determine the bound HTTP port");
