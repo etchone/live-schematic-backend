@@ -159,14 +159,19 @@ def test_coral(executable: Path, coral_root: Path) -> None:
 def main() -> int:
     parser = argparse.ArgumentParser()
     parser.add_argument("--executable", type=Path, required=True)
+    # The contract cases never touch CoralNPU; only the manifest case does, and
+    # it is registered separately so a missing checkout skips one test instead
+    # of taking the contract cases with it.
+    parser.add_argument("--coral", action="store_true", help="Also check the CoralNPU manifest.")
     args = parser.parse_args()
     test_contract(args.executable.resolve())
-    try:
-        coral_root = coralnpu_fixture.checkout()
-    except coralnpu_fixture.Unavailable as error:
-        print(f"SKIP: CoralNPU manifest: {error}", file=sys.stderr)
-        return 0
-    test_coral(args.executable.resolve(), coral_root)
+    if args.coral:
+        try:
+            coral_root = coralnpu_fixture.ready()
+        except coralnpu_fixture.Unavailable as error:
+            print(f"SKIP: CoralNPU manifest: {error}", file=sys.stderr)
+            return 0
+        test_coral(args.executable.resolve(), coral_root)
     print("input contract tests passed")
     return 0
 

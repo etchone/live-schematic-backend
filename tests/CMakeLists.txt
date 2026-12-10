@@ -1,5 +1,17 @@
 find_package(Python3 COMPONENTS Interpreter REQUIRED)
 
+# The CoralNPU checkout is a test input fetched over the network when absent.
+# Fetching is a fixture setup step, not a test: it has its own timeout and its
+# time never counts against the tests that read the checkout. Those tests never
+# fetch; they skip when the setup step left nothing behind.
+add_test(
+    NAME backend_coralnpu_checkout
+    COMMAND ${Python3_EXECUTABLE} ${CMAKE_CURRENT_SOURCE_DIR}/prepare_coralnpu.py)
+set_tests_properties(backend_coralnpu_checkout PROPERTIES
+    FIXTURES_SETUP coralnpu
+    TIMEOUT 600
+    LABELS setup)
+
 add_test(
     NAME backend_input_contract
     COMMAND ${Python3_EXECUTABLE} ${CMAKE_CURRENT_SOURCE_DIR}/test_inputs.py
@@ -9,8 +21,10 @@ set_tests_properties(backend_input_contract PROPERTIES TIMEOUT 30)
 add_test(
     NAME backend_coralnpu_manifest
     COMMAND ${Python3_EXECUTABLE} ${CMAKE_CURRENT_SOURCE_DIR}/test_inputs.py
-            --executable $<TARGET_FILE:live-schematic-inputs>)
-set_tests_properties(backend_coralnpu_manifest PROPERTIES TIMEOUT 120)
+            --executable $<TARGET_FILE:live-schematic-inputs> --coral)
+set_tests_properties(backend_coralnpu_manifest PROPERTIES
+    FIXTURES_REQUIRED coralnpu
+    TIMEOUT 120)
 
 if(TARGET live-schematic-backend)
     add_test(
@@ -38,7 +52,9 @@ if(TARGET live-schematic-backend)
         NAME backend_coralnpu_graph
         COMMAND ${Python3_EXECUTABLE} ${CMAKE_CURRENT_SOURCE_DIR}/test_coralnpu_graph.py
                 --executable $<TARGET_FILE:live-schematic-backend>)
-    set_tests_properties(backend_coralnpu_graph PROPERTIES TIMEOUT 180)
+    set_tests_properties(backend_coralnpu_graph PROPERTIES
+        FIXTURES_REQUIRED coralnpu
+        TIMEOUT 180)
     add_test(
         NAME backend_preprocess
         COMMAND ${Python3_EXECUTABLE} ${CMAKE_CURRENT_SOURCE_DIR}/test_preprocess.py

@@ -307,7 +307,7 @@ def main():
     parser.add_argument("--executable", type=Path, required=True)
     args = parser.parse_args()
     try:
-        coral_root = coralnpu_fixture.checkout()
+        coral_root = coralnpu_fixture.ready()
     except coralnpu_fixture.Unavailable as error:
         print(f"SKIP: CoralNPU REST graph tests: {error}", file=sys.stderr)
         return

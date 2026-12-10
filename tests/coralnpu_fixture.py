@@ -67,9 +67,12 @@ def _fetch(destination: Path) -> None:
 
 
 def checkout() -> Path:
-    """The checkout at the pinned revision, fetched on first use.
+    """The checkout at the pinned revision, fetched if it is absent or stale.
 
-    Raises Unavailable when it is absent and cannot be fetched.
+    Called only by prepare_coralnpu.py, the CTest fixture setup step: fetching
+    is network IO and must not run inside a test's time budget.
+
+    Raises Unavailable when it cannot be fetched.
     """
     if _revision(CHECKOUT) == REVISION:
         return CHECKOUT
@@ -80,4 +83,17 @@ def checkout() -> Path:
     fetched = _revision(CHECKOUT)
     if fetched != REVISION:
         raise Unavailable(f"fetched CoralNPU is at {fetched}, expected {REVISION}")
+    return CHECKOUT
+
+
+def ready() -> Path:
+    """The checkout when it is already at the pinned revision; never fetches.
+
+    Raises Unavailable with what to run instead, so a test skips without
+    spending its time budget on the network.
+    """
+    if _revision(CHECKOUT) != REVISION:
+        raise Unavailable(
+            f"no CoralNPU checkout at {REVISION} in {CHECKOUT}; "
+            "run `ctest -R backend_coralnpu_checkout` or `python3 tests/prepare_coralnpu.py`")
     return CHECKOUT
