@@ -6,17 +6,11 @@ add_test(
             --executable $<TARGET_FILE:live-schematic-inputs>)
 set_tests_properties(backend_input_contract PROPERTIES TIMEOUT 30)
 
-if(CORALNPU_ROOT)
-    if(NOT IS_DIRECTORY "${CORALNPU_ROOT}")
-        message(FATAL_ERROR "CORALNPU_ROOT is not a directory: ${CORALNPU_ROOT}")
-    endif()
-    add_test(
-        NAME backend_coralnpu_manifest
-        COMMAND ${Python3_EXECUTABLE} ${CMAKE_CURRENT_SOURCE_DIR}/test_inputs.py
-                --executable $<TARGET_FILE:live-schematic-inputs>
-                --coral-root ${CORALNPU_ROOT})
-    set_tests_properties(backend_coralnpu_manifest PROPERTIES TIMEOUT 30)
-endif()
+add_test(
+    NAME backend_coralnpu_manifest
+    COMMAND ${Python3_EXECUTABLE} ${CMAKE_CURRENT_SOURCE_DIR}/test_inputs.py
+            --executable $<TARGET_FILE:live-schematic-inputs>)
+set_tests_properties(backend_coralnpu_manifest PROPERTIES TIMEOUT 120)
 
 if(TARGET live-schematic-backend)
     add_test(
@@ -40,14 +34,11 @@ if(TARGET live-schematic-backend)
                 --executable $<TARGET_FILE:live-schematic-backend>)
     set_tests_properties(backend_reparse PROPERTIES TIMEOUT 120)
 
-    if(CORALNPU_ROOT)
-        add_test(
-            NAME backend_coralnpu_graph
-            COMMAND ${Python3_EXECUTABLE} ${CMAKE_CURRENT_SOURCE_DIR}/test_coralnpu_graph.py
-                    --executable $<TARGET_FILE:live-schematic-backend>
-                    --coral-root ${CORALNPU_ROOT})
-        set_tests_properties(backend_coralnpu_graph PROPERTIES TIMEOUT 120)
-    endif()
+    add_test(
+        NAME backend_coralnpu_graph
+        COMMAND ${Python3_EXECUTABLE} ${CMAKE_CURRENT_SOURCE_DIR}/test_coralnpu_graph.py
+                --executable $<TARGET_FILE:live-schematic-backend>)
+    set_tests_properties(backend_coralnpu_graph PROPERTIES TIMEOUT 180)
     add_test(
         NAME backend_preprocess
         COMMAND ${Python3_EXECUTABLE} ${CMAKE_CURRENT_SOURCE_DIR}/test_preprocess.py

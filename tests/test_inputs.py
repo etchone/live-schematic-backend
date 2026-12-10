@@ -9,6 +9,8 @@ import subprocess
 import sys
 import tempfile
 
+import coralnpu_fixture
+
 USAGE = "Usage: live-schematic-inputs -f <vlist> <db-path>\n"
 
 
@@ -144,10 +146,6 @@ def test_contract(executable: Path) -> None:
 
 def test_coral(executable: Path, coral_root: Path) -> None:
     manifest = Path(__file__).parent / "fixtures" / "coralnpu" / "rvv_design.f"
-    expected_sha = "a53eaab1f191544d3a7e5052b0aeb4722d29aaee"
-    revision = subprocess.run(["git", "-C", str(coral_root), "rev-parse", "HEAD"], capture_output=True, text=True, encoding="utf-8", check=True).stdout.strip()
-    if revision != expected_sha:
-        fail(f"CoralNPU root revision {revision!r}, expected {expected_sha!r}")
     design = coral_root / "hdl" / "verilog" / "rvv" / "design"
     actual = sorted(path.relative_to(coral_root).as_posix() for path in design.rglob("*") if path.is_file() and path.suffix in {".v", ".sv"})
     entries = [line.strip() for line in manifest.read_text(encoding="utf-8").splitlines() if line.strip()]
@@ -161,12 +159,14 @@ def test_coral(executable: Path, coral_root: Path) -> None:
 def main() -> int:
     parser = argparse.ArgumentParser()
     parser.add_argument("--executable", type=Path, required=True)
-    parser.add_argument("--coral-root", type=Path)
     args = parser.parse_args()
-    if args.coral_root:
-        test_coral(args.executable.resolve(), args.coral_root.resolve())
-    else:
-        test_contract(args.executable.resolve())
+    test_contract(args.executable.resolve())
+    try:
+        coral_root = coralnpu_fixture.checkout()
+    except coralnpu_fixture.Unavailable as error:
+        print(f"SKIP: CoralNPU manifest: {error}", file=sys.stderr)
+        return 0
+    test_coral(args.executable.resolve(), coral_root)
     print("input contract tests passed")
     return 0
 

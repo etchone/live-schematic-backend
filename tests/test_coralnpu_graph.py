@@ -10,16 +10,18 @@ from pathlib import Path
 import shutil
 import sqlite3
 import subprocess
+import sys
 import tempfile
 from urllib.parse import urlencode
 
+import coralnpu_fixture
 from test_logic_blocks import request
 from test_reparse import advance_mtime
 from test_reparse import restart
 from test_startup_query import check_source, equal, get, named, require, service
 
 
-CORAL_REVISION = "a53eaab1f191544d3a7e5052b0aeb4722d29aaee"
+CORAL_REVISION = coralnpu_fixture.REVISION
 RTL = Path("hdl/verilog/rvv")
 SOURCES = (
     RTL / "design/Aligner.sv",
@@ -303,9 +305,13 @@ def test_coralnpu_graph(executable, coral_root):
 def main():
     parser = argparse.ArgumentParser()
     parser.add_argument("--executable", type=Path, required=True)
-    parser.add_argument("--coral-root", type=Path, required=True)
     args = parser.parse_args()
-    test_coralnpu_graph(args.executable.resolve(), args.coral_root.resolve())
+    try:
+        coral_root = coralnpu_fixture.checkout()
+    except coralnpu_fixture.Unavailable as error:
+        print(f"SKIP: CoralNPU REST graph tests: {error}", file=sys.stderr)
+        return
+    test_coralnpu_graph(args.executable.resolve(), coral_root)
     print("CoralNPU REST graph tests passed")
 
 
