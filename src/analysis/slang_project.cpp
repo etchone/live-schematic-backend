@@ -319,6 +319,10 @@ std::filesystem::file_time_type current_mtime(const std::filesystem::path& file)
     return mtime;
 }
 
+[[noreturn]] void duplicate_source(const std::filesystem::path& file, std::string_view cause) {
+    throw AnalysisError(file.string() + ":1: duplicate RTL source buffer: " + std::string(cause));
+}
+
 }  // namespace
 
 AnalysisResult analyze_project(const std::vector<SourceSnapshot>& sources,
@@ -338,6 +342,19 @@ AnalysisResult analyze_project(const std::vector<SourceSnapshot>& sources,
     std::set<std::filesystem::path> design_files;
     std::vector<std::shared_ptr<SyntaxTree>> trees;
     for (const auto& source : sources) {
+        // Slang throws a generic runtime_error when the same path is assigned
+        // twice, which would surface as a 500. The path is reachable twice
+        // either from the file list itself or because an earlier source pulled
+        // it in as an include; name the conflict and its fix instead.
+        if (design_files.contains(source.file)) {
+            duplicate_source(source.file,
+                             "the file is listed more than once in the file list; remove the repeated source entry");
+        }
+        if (manager.isCached(source.file)) {
+            duplicate_source(source.file,
+                             "the file is included by another source and also listed as a file list source; "
+                             "remove it from the file list or remove the include");
+        }
         design_files.insert(source.file);
         const auto buffer = manager.assignText(source.file.generic_string(), source.text);
         trees.push_back(SyntaxTree::fromBuffer(buffer, manager, bag));
@@ -356,7 +373,13 @@ AnalysisResult analyze_project(const std::vector<SourceSnapshot>& sources,
         const auto path = normalized(manager.getFullPath(id));
         const auto from = manager.getIncludedFrom(id);
         if (from) includes[normalized(manager.getFullPath(from.buffer()))].push_back(path);
-        if (design_files.contains(path)) continue;
+        // An explicitly listed file can also be opened by an include while
+        // another source is parsed. Slang then reuses its buffer instead of
+        // throwing, so report the same conflict as the order that throws.
+        if (design_files.contains(path)) {
+            duplicate_source(path, "the file is included by another source and also listed as a file list source; "
+                                   "remove it from the file list or remove the include");
+        }
         const auto text = manager.getSourceText(id);
         headers.push_back({path, std::string(text), current_mtime(path)});
         header_buffers.push_back({text, nullptr, id});

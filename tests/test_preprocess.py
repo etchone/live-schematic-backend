@@ -946,6 +946,110 @@ def test_reload_library_takeover(executable):
             equal(layout_rows(db), documents, "the cleaned modules keep their layouts")
 
 
+SOURCE_CONFLICT_TOP = """`include "macros.svh"
+`include "defs.svh"
+module top(input logic [`TOP_WIDTH-1:0] d, output logic [`TOP_WIDTH-1:0] q);
+    hdr_mod u_h(.d(d[0]), .q(q[0]));
+endmodule
+"""
+SOURCE_CONFLICT_AUX = """`include "defs.svh"
+module aux(input logic d, output logic q);
+    hdr_mod u_a(.d(d), .q(q));
+endmodule
+"""
+SOURCE_CONFLICT_DEFS = """module hdr_mod(input logic d, output logic q);
+    assign q = d;
+endmodule
+"""
+SOURCE_CONFLICT_MACROS = "`define TOP_WIDTH 5\n"
+SOURCE_CONFLICT_LAYOUT = {"kind": "source-conflict", "nodes": [{"id": "u_h", "at": [1, 2]}]}
+
+
+def check_source_conflict(body, conflict, detail, label):
+    """A duplicate-buffer rejection names the path and says how to repair it."""
+    error = body["error"]
+    require(str(conflict.resolve()) in error,
+            f"{label}: the diagnostic must name the conflicting path, got {error!r}")
+    for needle in ("duplicate RTL source buffer", "file list", "source", "remove", detail):
+        require(needle in error,
+                f"{label}: the diagnostic must contain {needle!r}, got {error!r}")
+
+
+def test_source_conflicts(executable):
+    """Duplicate source buffers answer 422 and leave the service usable.
+
+    A header reached through ``include`` is an implicit design input.  Listing
+    the same header again as a source, or listing one source twice, used to make
+    Slang throw out of the query, which answered 500.  The query must answer
+    422, name the conflicting file and how to fix the list, and leave every
+    committed row untouched.  Repairing the list with POST /api/reload in the
+    same process must serve the baseline graph again.  The two healthy shapes
+    keep the detector from overreaching: one header included by two sources is
+    not a conflict, and the two listings of the header are checked in both
+    orders.
+    """
+    with tempfile.TemporaryDirectory(prefix="live-schematic-source-conflict-") as directory:
+        root = Path(directory).resolve()
+        (root / "src").mkdir()
+        (root / "inc").mkdir()
+        main = root / "src" / "main.sv"
+        aux = root / "src" / "aux.sv"
+        defs = root / "inc" / "defs.svh"
+        macros = root / "inc" / "macros.svh"
+        write_source(main, SOURCE_CONFLICT_TOP)
+        write_source(aux, SOURCE_CONFLICT_AUX)
+        write_source(defs, SOURCE_CONFLICT_DEFS)
+        write_source(macros, SOURCE_CONFLICT_MACROS)
+        manifest = root / "project.f"
+        valid = ["+incdir+inc", "src/main.sv", "src/aux.sv"]
+        write_lines(manifest, valid)
+        db = root / "project.db"
+        with service(executable, root, manifest.relative_to(root), db) as port:
+            warm(port, "top", "aux")
+            equal(width(port, "top", "d"), 5, "baseline top width")
+            put_layout(port, "top", SOURCE_CONFLICT_LAYOUT, "conflict baseline")
+            baseline = get(port, module_url("top"))
+            equal(baseline["layout"], SOURCE_CONFLICT_LAYOUT, "baseline top layout")
+            # Two sources including the same header, without listing it, is
+            # ordinary reuse of an include buffer and must stay healthy.
+            equal(named(get(port, module_url("aux"))["instances"],
+                        "aux instances")["u_a"]["target"],
+                  "hdr_mod", "a shared include keeps both source graphs")
+
+            cases = (
+                ("include then list the header source",
+                 valid + ["inc/defs.svh"], defs, "included by another source"),
+                ("include then list the macro-only header source",
+                 valid + ["inc/macros.svh"], macros, "included by another source"),
+                ("list the source twice",
+                 ["+incdir+inc", "src/main.sv", "src/main.sv"],
+                 main, "listed more than once"),
+                ("list the header source before the including source",
+                 ["+incdir+inc", "inc/defs.svh", "src/main.sv"],
+                 defs, "included by another source"),
+                ("list the macro-only header source before the including source",
+                 ["+incdir+inc", "inc/macros.svh", "src/main.sv"],
+                 macros, "included by another source"),
+            )
+            for label, lines, conflict, detail in cases:
+                write_lines(manifest, lines)
+                reload(port, label, True)
+                after_reload = snapshot(db)
+                body = expect_error(port, db, module_url("top"), 422, label)
+                check_source_conflict(body, conflict, detail, label)
+                equal(snapshot(db), after_reload,
+                      f"{label}: the rejected query preserves the database")
+                require("top" in published_modules(db),
+                        f"{label}: the rejected query keeps the last published module")
+                # Repairing the list in the same process must serve the old
+                # graph again: the failure neither poisons the service nor
+                # discards what was committed before it.
+                write_lines(manifest, valid)
+                reload(port, label + ": repaired", True)
+                equal(get(port, module_url("top")), baseline,
+                      f"{label}: the repaired project serves the baseline graph")
+
+
 def main():
     parser = argparse.ArgumentParser()
     parser.add_argument("--executable", required=True, type=Path)
@@ -953,6 +1057,7 @@ def main():
     test_preprocess(executable)
     test_reload(executable)
     test_reload_library_takeover(executable)
+    test_source_conflicts(executable)
     print("preprocess and include tests passed")
 
 
