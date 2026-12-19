@@ -222,6 +222,18 @@ void serve(ProjectService& service, std::uint16_t port) {
                        [&service](const Rest::Request&, Http::ResponseWriter response) {
         return no_body_route(response, [&service] { service.rescan(); });
     });
+    // A reload is parameterless too: the body says nothing and is ignored. It
+    // answers whether the reloaded file list changed the effective project
+    // configuration, which is the only thing that invalidates the library.
+    Rest::Routes::Post(router, "/api/reload",
+                       [&service](const Rest::Request&, Http::ResponseWriter response) {
+        try {
+            const auto changed = service.reload();
+            return respond(response, Http::Code::Ok, {{"changed", changed}});
+        } catch (const std::exception& error) {
+            return error_response(response, error, "reload failed");
+        }
+    });
     Tcp::Listener listener(Address("127.0.0.1", Pistache::Port(port)));
     listener.init(1);
     // The handler creates one request parser per accepted connection, so the

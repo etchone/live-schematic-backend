@@ -731,6 +731,154 @@ ON CONFLICT(module_name,file_id) DO UPDATE SET from_library = 0
     write.commit();
 }
 
+void Storage::reload(const std::string& configuration,
+                     const std::vector<SourceSnapshot>& sources,
+                     const std::vector<SourceSnapshot>& library,
+                     const std::vector<SourceDeclaration>& declarations) {
+    auto* db = db_.get();
+    Transaction write(db, "BEGIN IMMEDIATE");
+    // The reloaded file list is one image: every source snapshot it loaded and
+    // every declaration its text has now. The library admission state of the
+    // old index is the only thing carried across, so a `-v` file that was never
+    // admitted stays out of the index while one a closure reached keeps its
+    // rows with the names its new text declares.
+    // reload_proof is the one table that survives this transaction: it holds
+    // names whose module remains proved by an earlier index row even though the
+    // new manifest declares them only in an unadmitted `-v` file, which adds no
+    // index row. Such a name must still be a removal candidate on a later reload,
+    // so the proof lives in the connection's temp database for the service
+    // lifetime and is never written into the persistent schema.
+    sql(db, "CREATE TEMP TABLE IF NOT EXISTS reload_proof (name TEXT PRIMARY KEY)");
+    sql(db, "CREATE TEMP TABLE reload_files (path TEXT PRIMARY KEY)");
+    sql(db, "CREATE TEMP TABLE reload_declared (path TEXT NOT NULL, module_name TEXT NOT NULL, "
+            "from_library INTEGER NOT NULL, PRIMARY KEY(path,module_name))");
+    sql(db, "CREATE TEMP TABLE reload_admitted (path TEXT PRIMARY KEY)");
+    sql(db, "CREATE TEMP TABLE reload_gone (name TEXT PRIMARY KEY)");
+    sql(db, "CREATE TEMP TABLE reload_proven (name TEXT PRIMARY KEY)");
+    {
+        Statement file(db, "INSERT OR IGNORE INTO reload_files(path) VALUES(?1)");
+        for (const auto& source : sources) file.run(utf8(source.file));
+        for (const auto& source : library) file.run(utf8(source.file));
+    }
+    {
+        Statement declare(db, "INSERT OR IGNORE INTO reload_declared(path,module_name,from_library) "
+                              "VALUES(?1,?2,?3)");
+        for (const auto& declaration : declarations) {
+            const auto path = utf8(declaration.file);
+            for (const auto& name : declaration.modules) {
+                declare.run(path, name, declaration.from_library ? Id(1) : Id(0));
+            }
+        }
+    }
+    // A `-v` file is admitted per file: admitting it indexed all declarations
+    // its text had. Those paths are captured before the old rows are dropped.
+    sql(db, R"sql(
+INSERT INTO reload_admitted(path)
+SELECT DISTINCT f.path
+FROM module_declarations d JOIN source_files f ON f.id = d.file_id
+WHERE d.from_library = 1
+)sql");
+    // Proven names are the ones an earlier reload or startup scan indexed plus
+    // the ones a previous reload already carried as proof. A module is removed
+    // when it is proven and no ordinary or `-v` text in the reloaded list
+    // declares the name any more. Matching by name rather than by the publishing
+    // file matters when the declaration moved earlier: the module row keeps the
+    // file it was last published from, which may already have left the list. A
+    // module no index row ever proved (one only a header produced) is never a
+    // candidate, and a name still declared anywhere keeps its data. Layouts and
+    // source files are not in the cascade.
+    sql(db, R"sql(
+INSERT INTO reload_proven(name)
+SELECT module_name FROM module_declarations
+UNION
+SELECT name FROM reload_proof
+)sql");
+    sql(db, R"sql(
+INSERT INTO reload_gone(name)
+SELECT p.name
+FROM reload_proven p JOIN modules m ON m.name = p.name
+WHERE NOT EXISTS (SELECT 1 FROM reload_declared n WHERE n.module_name = p.name)
+)sql");
+    sql(db, "DELETE FROM modules WHERE name IN (SELECT name FROM reload_gone)");
+    sql(db, "DELETE FROM module_declarations");
+    {
+        // The snapshots are the new project files; their mtimes are current.
+        Statement upsert(db, R"sql(
+INSERT INTO source_files(path,mtime) VALUES(?1,?2)
+ON CONFLICT(path) DO UPDATE SET mtime = excluded.mtime
+)sql");
+        for (const auto& source : sources) {
+            upsert.run(utf8(source.file), source.mtime.time_since_epoch().count());
+        }
+        for (const auto& source : library) {
+            upsert.run(utf8(source.file), source.mtime.time_since_epoch().count());
+        }
+    }
+    sql(db, R"sql(
+INSERT INTO module_declarations(file_id,module_name,from_library)
+SELECT f.id,n.module_name,0
+FROM reload_declared n JOIN source_files f ON f.path = n.path
+WHERE n.from_library = 0
+ON CONFLICT(module_name,file_id) DO UPDATE SET from_library = 0
+)sql");
+    sql(db, R"sql(
+INSERT INTO module_declarations(file_id,module_name,from_library)
+SELECT f.id,n.module_name,1
+FROM reload_declared n JOIN source_files f ON f.path = n.path
+WHERE n.from_library = 1
+  AND n.path IN (SELECT path FROM reload_admitted)
+ON CONFLICT(module_name,file_id) DO NOTHING
+)sql");
+    // A proof ends when its module was removed, no longer exists or has a real
+    // index row again (ordinary or admitted `-v`). A proven module that is still
+    // declared but has no index row keeps its proof for the next reload, so an
+    // unadmitted `-v` can hold the module while its declaration stays out of the
+    // index.
+    sql(db, R"sql(
+DELETE FROM reload_proof
+WHERE name IN (SELECT name FROM reload_gone)
+   OR NOT EXISTS (SELECT 1 FROM modules m WHERE m.name = reload_proof.name)
+   OR EXISTS (SELECT 1 FROM module_declarations d WHERE d.module_name = reload_proof.name)
+)sql");
+    sql(db, R"sql(
+INSERT OR IGNORE INTO reload_proof(name)
+SELECT p.name
+FROM reload_proven p JOIN modules m ON m.name = p.name
+WHERE EXISTS (SELECT 1 FROM reload_declared n WHERE n.module_name = p.name)
+  AND NOT EXISTS (SELECT 1 FROM module_declarations d WHERE d.module_name = p.name)
+)sql");
+    // A different configuration makes every recorded mtime meaningless for
+    // freshness; the module rows stay and re-analyse on their next request.
+    std::string stored;
+    {
+        Statement query(db, "SELECT configuration FROM analysis_config WHERE id = 1");
+        if (query.next()) stored = query.text(0);
+    }
+    if (stored != configuration) {
+        sql(db, "DELETE FROM module_inputs");
+        Statement replace(db, R"sql(
+INSERT INTO analysis_config(id,configuration) VALUES(1,?1)
+ON CONFLICT(id) DO UPDATE SET configuration = excluded.configuration
+)sql");
+        replace.run(configuration);
+    }
+    // Source files that left the project and that no surviving analysis row
+    // still references are no longer part of the library. Referenced files,
+    // including headers a kept module points into, stay.
+    sql(db, R"sql(
+DELETE FROM source_files
+WHERE path NOT IN (SELECT path FROM reload_files)
+  AND NOT EXISTS (SELECT 1 FROM modules m WHERE m.file_id = source_files.id)
+  AND NOT EXISTS (SELECT 1 FROM module_inputs i WHERE i.file_id = source_files.id)
+  AND NOT EXISTS (SELECT 1 FROM instances i WHERE i.file_id = source_files.id)
+  AND NOT EXISTS (SELECT 1 FROM functional_blocks b WHERE b.file_id = source_files.id)
+  AND NOT EXISTS (SELECT 1 FROM module_declarations d WHERE d.file_id = source_files.id)
+)sql");
+    sql(db, "DROP TABLE reload_files; DROP TABLE reload_declared; "
+            "DROP TABLE reload_admitted; DROP TABLE reload_gone; DROP TABLE reload_proven");
+    write.commit();
+}
+
 Storage::VariantState Storage::variant_state(const std::string& name,
                                              const std::map<std::string, std::string>& parameters) const {
     // variant() throws QueryError for an unknown parameter name, exactly as a

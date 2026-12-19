@@ -50,7 +50,7 @@ std::string analysis_configuration(const Filelist& filelist) {
 }  // namespace
 
 ProjectService::ProjectService(fs::path filelist, fs::path database)
-    : filelist_(load_project_filelist(filelist)) {
+    : filelist_path_(std::move(filelist)), filelist_(load_project_filelist(filelist_path_)) {
     // Start-up reads every source and scans the ordinary ones for declarations;
     // it elaborates nothing, so a project whose RTL does not elaborate still
     // starts and fails only on an input it cannot read.
@@ -132,6 +132,53 @@ void ProjectService::rescan() {
     storage_->rescan(ordinary, library, changed);
     std::erase_if(library_, [&](const SourceSnapshot& snapshot) { return gone.contains(snapshot.file); });
     sources_ = std::move(design);
+}
+
+bool ProjectService::reload() {
+    std::lock_guard lock(mutex_);
+    // A missing or malformed file list is the request's project input, exactly
+    // like an unreadable source: report it as 422 instead of a server error.
+    Filelist candidate;
+    try {
+        candidate = load_project_filelist(filelist_path_);
+    } catch (const std::runtime_error& error) {
+        throw AnalysisError(error.what());
+    }
+    // The effective configuration is the include environment and exact file
+    // sets in original order. An equivalent rewrite of the list (other spacing,
+    // `-D` instead of `+define+`, comments) changes none of them, so it neither
+    // touches the database nor expires a single variant.
+    const auto configuration = analysis_configuration(candidate);
+    if (configuration == analysis_configuration(filelist_)) return false;
+    // Read the whole new state before writing anything. A source that exists
+    // but cannot be read throws AnalysisError here, before the lock is released
+    // or the database is touched.
+    std::vector<SourceSnapshot> design;
+    std::vector<SourceDeclaration> declarations;
+    design.reserve(candidate.sources.size());
+    declarations.reserve(candidate.sources.size() + candidate.library_sources.size());
+    for (const auto& file : candidate.sources) {
+        design.push_back(read_source_snapshot(file));
+        declarations.push_back({file, module_declarations(design.back().text), false});
+    }
+    std::vector<SourceSnapshot> library;
+    library.reserve(candidate.library_sources.size());
+    for (const auto& file : candidate.library_sources) {
+        library.push_back(read_source_snapshot(file));
+        declarations.push_back({file, module_declarations(library.back().text), true});
+    }
+    // One transaction installs the configuration, index, library cleanup and
+    // cache expiry. Any failure throws before the in-memory state changes.
+    storage_->reload(configuration, design, library, declarations);
+    // Commit happened: no operation below can throw. Swap rather than assign so
+    // the served state switches atomically even with an allocation-free path.
+    filelist_.sources.swap(candidate.sources);
+    filelist_.include_dirs.swap(candidate.include_dirs);
+    filelist_.defines.swap(candidate.defines);
+    filelist_.library_sources.swap(candidate.library_sources);
+    sources_.swap(design);
+    library_.swap(library);
+    return true;
 }
 
 void ProjectService::ensure_published(const std::string& name,

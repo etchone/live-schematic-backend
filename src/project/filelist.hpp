@@ -7,7 +7,7 @@
 namespace live_schematic {
 
 // A v list and its `-f` includes, flattened. Every path is relative to the
-// process working directory, exactly as `+incdir+` already is.
+// process working directory, exactly as `+incdir+` and `-I` already are.
 struct Filelist {
     std::vector<std::filesystem::path> sources;
     std::vector<std::filesystem::path> include_dirs;
@@ -21,8 +21,9 @@ struct Filelist {
 std::filesystem::path path_from_utf8(const std::string& value);
 // Reads a v list. A `-f <file>...` entry includes another v list, whose entries
 // are appended and whose `+incdir+`, `+define+`, `-f` and `-v` entries have the
-// same scope as the top level's. Not to be confused with the command-line `-f`
-// that names the v list itself.
+// same scope as the top level's. Each `-I` and `-D` line contributes exactly one
+// include directory or define, in order, to the same lists. Not to be confused
+// with the command-line `-f` that names the v list itself.
 Filelist load_project_filelist(const std::filesystem::path& filelist);
 
 }  // namespace live_schematic

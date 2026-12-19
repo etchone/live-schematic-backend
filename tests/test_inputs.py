@@ -3,6 +3,9 @@
 from __future__ import annotations
 
 import argparse
+import contextlib
+import io
+import json
 import os
 from pathlib import Path
 import subprocess
@@ -12,6 +15,7 @@ import tempfile
 import coralnpu_fixture
 
 USAGE = "Usage: live-schematic-inputs -f <vlist> <db-path>\n"
+SKIP_RETURN_CODE = 77
 
 
 def fail(message: str) -> None:
@@ -156,6 +160,57 @@ def test_coral(executable: Path, coral_root: Path) -> None:
         expect_ok(result, [str((coral_root / entry).resolve()) for entry in entries], "CoralNPU manifest")
 
 
+def test_skip_contract(executable: Path) -> None:
+    """An unavailable checkout must end in CTest's skip code, not success."""
+    import prepare_coralnpu
+    import test_coralnpu_graph
+
+    reason = "simulated unavailable CoralNPU checkout"
+
+    def unavailable(*_args, **_kwargs):
+        raise coralnpu_fixture.Unavailable(reason)
+
+    saved = coralnpu_fixture.checkout, coralnpu_fixture.ready, sys.argv
+    coralnpu_fixture.checkout = coralnpu_fixture.ready = unavailable
+    try:
+        runs = (
+            ("prepare_coralnpu.py", prepare_coralnpu.main, []),
+            ("test_coralnpu_graph.py", test_coralnpu_graph.main,
+             ["--executable", str(executable)]),
+            ("test_inputs.py --coral", main, ["--executable", str(executable), "--coral"]),
+        )
+        for label, function, arguments in runs:
+            sys.argv = [label.split()[0], *arguments]
+            stderr = io.StringIO()
+            with contextlib.redirect_stderr(stderr):
+                code = function()
+            if code != SKIP_RETURN_CODE:
+                fail(f"{label}: return code {code!r}, expected skip code {SKIP_RETURN_CODE}")
+            if "SKIP" not in stderr.getvalue() or reason not in stderr.getvalue():
+                fail(f"{label}: skip reason missing from {stderr.getvalue()!r}")
+    finally:
+        coralnpu_fixture.checkout, coralnpu_fixture.ready, sys.argv = saved
+
+
+def test_skip_properties(ctest: Path, build_dir: Path) -> None:
+    """CTest must be configured to treat the skip return code as Skipped."""
+    result = subprocess.run(
+        [str(ctest), "--test-dir", str(build_dir), "--show-only=json-v1"],
+        capture_output=True, text=True, encoding="utf-8", timeout=30, check=False)
+    if result.returncode != 0 or result.stderr:
+        fail(f"ctest --show-only failed: rc={result.returncode}, stderr={result.stderr!r}")
+    tests = {test["name"]: {row["name"]: row["value"] for row in test.get("properties", [])}
+             for test in json.loads(result.stdout)["tests"]}
+    required = {"backend_coralnpu_checkout", "backend_coralnpu_manifest"}
+    missing = required - set(tests)
+    if missing:
+        fail(f"CTest is missing {sorted(missing)}")
+    for name in (required | {"backend_coralnpu_graph"}) & set(tests):
+        code = tests[name].get("SKIP_RETURN_CODE")
+        if code != SKIP_RETURN_CODE:
+            fail(f"{name}: SKIP_RETURN_CODE is {code!r}, expected {SKIP_RETURN_CODE}")
+
+
 def main() -> int:
     parser = argparse.ArgumentParser()
     parser.add_argument("--executable", type=Path, required=True)
@@ -163,15 +218,27 @@ def main() -> int:
     # it is registered separately so a missing checkout skips one test instead
     # of taking the contract cases with it.
     parser.add_argument("--coral", action="store_true", help="Also check the CoralNPU manifest.")
+    parser.add_argument("--verify-skip", action="store_true",
+                        help="Check the CoralNPU scripts and CTest registration skip when unavailable.")
+    parser.add_argument("--ctest", type=Path, help="ctest executable used by --verify-skip.")
+    parser.add_argument("--build-dir", type=Path, help="Configured build directory for --verify-skip.")
     args = parser.parse_args()
-    test_contract(args.executable.resolve())
+    executable = args.executable.resolve()
+    if args.verify_skip:
+        if args.ctest is None or args.build_dir is None:
+            fail("--verify-skip requires --ctest and --build-dir")
+        test_skip_contract(executable)
+        test_skip_properties(args.ctest, args.build_dir)
+        print("CoralNPU skip contract tests passed")
+        return 0
     if args.coral:
         try:
             coral_root = coralnpu_fixture.ready()
         except coralnpu_fixture.Unavailable as error:
             print(f"SKIP: CoralNPU manifest: {error}", file=sys.stderr)
-            return 0
-        test_coral(args.executable.resolve(), coral_root)
+            return SKIP_RETURN_CODE
+        test_coral(executable, coral_root)
+    test_contract(executable)
     print("input contract tests passed")
     return 0
 

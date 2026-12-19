@@ -13,6 +13,9 @@ if(BUILD_SERVER)
     # Every dependency is fetched from its pinned revision at configure time, so
     # a clone of this repository builds on any machine with a toolchain and
     # network access: no system packages, no local prefixes to point at.
+    # Show FetchContent progress by default; an explicit -D still wins because
+    # the cached value is only a default.
+    set(FETCHCONTENT_QUIET OFF CACHE BOOL "Suppress FetchContent output")
     include(FetchContent)
     # Pistache vendors rapidjson 1.1.0, whose cmake_minimum_required predates
     # 3.5; CMake 4 refuses it without this compatibility floor.

@@ -4,6 +4,8 @@ from __future__ import annotations
 
 import argparse
 from contextlib import closing
+from http.client import HTTPConnection
+import json
 import os
 from pathlib import Path
 import shutil
@@ -11,9 +13,11 @@ import sqlite3
 import subprocess
 import tempfile
 
+from test_logic_blocks import request
 from test_reparse import advance_mtime, restart
-from test_startup_query import (check_source, equal, expect_error, get, require, service,
-                                snapshot, warm)
+from test_startup_query import (check_source, declaration_rows, equal, expect_error, get,
+                                module_inputs, module_url, published_modules, query, require,
+                                service, snapshot, warm)
 
 
 MAIN = """`include "nested.svh"
@@ -579,10 +583,376 @@ def test_duplicate_defines(executable):
             equal(width(port, "top", "din"), 12, "last repeated define wins")
 
 
+RELOAD = "/api/reload"
+RELOAD_TOP = """`include "width.svh"
+module top(input logic [`TOP_W-1:0] din);
+endmodule
+"""
+RELOAD_WIDTH = """`ifdef WIDE
+`define TOP_W 8
+`else
+`define TOP_W 4
+`endif
+"""
+RELOAD_SIZED = """module sized(input logic [`WIDTH-1:0] s);
+endmodule
+"""
+RELOAD_GONE = """module gone_mod(input logic d, output logic q);
+    assign q = d;
+endmodule
+"""
+RELOAD_LIB = """module lib_mod(input logic d, output logic q);
+    assign q = d;
+endmodule
+"""
+RELOAD_LEAF = """module leaf(input logic d, output logic q);
+    assign q = d;
+endmodule
+"""
+RELOAD_EXTRA = """module extra_mod(input logic d, output logic q);
+    assign q = d;
+endmodule
+"""
+RELOAD_ADDED = """module added_mod(input logic d, output logic q);
+    assign q = d;
+endmodule
+"""
+TOP_LAYOUT = {"kind": "reload-top", "nodes": [{"id": "u_top", "at": [3, 4]}]}
+GONE_LAYOUT_DOC = {"kind": "reload-gone", "nodes": [{"id": "u_gone", "at": [-2, 5]}]}
+LIB_LAYOUT = {"kind": "reload-lib", "nodes": [{"id": "u_lib", "at": [0, 0]}]}
+
+
+def write_lines(path, lines):
+    path.write_text("\n".join(lines) + "\n", encoding="utf-8")
+
+
+def reload_raw(port, method="POST", path=RELOAD, body=None):
+    payload = None
+    headers = {}
+    if body is not None:
+        payload = body if isinstance(body, str) else json.dumps(body)
+        headers["Content-Type"] = "application/json"
+    with closing(HTTPConnection("127.0.0.1", port, timeout=120)) as conn:
+        conn.request(method, path, body=payload, headers=headers)
+        response = conn.getresponse()
+        return response.status, response.read()
+
+
+def reload(port, label, changed):
+    status, raw = reload_raw(port)
+    equal(status, 200, f"{label}: reload status ({raw!r})")
+    equal(raw, b'{"changed":true}' if changed else b'{"changed":false}',
+          f"{label}: reload body")
+    return json.loads(raw)
+
+
+def reload_error(port, db, label, diagnostic=None):
+    before = snapshot(db)
+    status, raw = reload_raw(port)
+    equal(status, 422, f"{label}: reload status ({raw!r})")
+    body = json.loads(raw)
+    require(isinstance(body, dict), f"{label}: error body must be an object, got {body!r}")
+    equal(set(body), {"error"}, f"{label}: error body shape")
+    require(isinstance(body["error"], str) and body["error"].strip(),
+            f"{label}: missing error diagnostic in {body!r}")
+    if diagnostic is not None:
+        require(diagnostic in body["error"],
+                f"{label}: diagnostic must contain {diagnostic!r}, got {body['error']!r}")
+    equal(snapshot(db), before, f"{label}: failed reload preserves the database")
+    return body
+
+
+def put_layout(port, name, document, label):
+    status, body = request(port, "PUT", module_url(name) + "/layout", document)
+    equal((status, body), (200, {"status": "ok"}), f"{label}: PUT layout {name}")
+
+
+def layout_rows(db):
+    return query(db, "SELECT module_name, parameters, layout_json FROM module_layouts "
+                     "ORDER BY module_name, parameters")
+
+
+def module_count(db, name):
+    return query(db, "SELECT COUNT(*) FROM modules WHERE name = ?", (name,))[0][0]
+
+
+def stored_width(db, module, net):
+    rows = query(db, "SELECT n.bit_width FROM nets n JOIN modules m ON m.id = n.module_id "
+                     "WHERE m.name = ? AND n.name = ?", (module, net))
+    require(len(rows) == 1, f"{module}.{net} must have one stored net, got {rows!r}")
+    return rows[0][0]
+
+
+def test_reload(executable):
+    """POST /api/reload: manifest options, invalidation, cleanup and rollback."""
+    with tempfile.TemporaryDirectory(prefix="live-schematic-reload-") as directory:
+        root = Path(directory).resolve()
+        (root / "src").mkdir()
+        (root / "inc").mkdir()
+        (root / "lib").mkdir()
+        (root / "lists").mkdir()
+        sources = {
+            "top": (root / "src" / "top.sv", RELOAD_TOP),
+            "sized": (root / "src" / "sized.sv", RELOAD_SIZED),
+            "gone": (root / "src" / "gone.sv", RELOAD_GONE),
+            "leaf": (root / "src" / "leaf.sv", RELOAD_LEAF),
+            "extra": (root / "src" / "extra.sv", RELOAD_EXTRA),
+            "added": (root / "src" / "added.sv", RELOAD_ADDED),
+            "header": (root / "inc" / "width.svh", RELOAD_WIDTH),
+            "lib": (root / "lib" / "lib.sv", RELOAD_LIB),
+        }
+        for path, text in sources.values():
+            path.write_text(text, encoding="utf-8")
+        manifest = root / "project.f"
+        nested = root / "lists" / "env.f"
+        root_lines = ["-Iinc", "-DWIDE", "-DWIDTH=7", "-flists/env.f",
+                      "src/top.sv", "src/sized.sv", "src/gone.sv", "-vlib/lib.sv"]
+        env_lines = ["src/leaf.sv"]
+        write_lines(manifest, root_lines)
+        write_lines(nested, env_lines)
+        db = root / "project.db"
+        with service(executable, root, manifest.relative_to(root), db) as port:
+            warm(port, "top", "sized", "gone_mod")
+            equal(width(port, "top", "din"), 8, "start-up -DWIDE selects the wide top")
+            equal(width(port, "sized", "s"), 7, "start-up -DWIDTH supplies the width")
+            put_layout(port, "top", TOP_LAYOUT, "initial")
+            put_layout(port, "gone_mod", GONE_LAYOUT_DOC, "initial")
+            baseline = snapshot(db)
+            documents = layout_rows(db)
+            inputs = module_inputs(db)
+            require(inputs, "the warmed modules must have dependency records")
+
+            # The route is POST only, and a body is ignored.  With no change it
+            # is a pure read: no row, not even module_inputs, moves.
+            equal(reload_raw(port, method="GET")[0], 405, "GET is not a reload")
+            equal(reload_raw(port, method="PUT")[0], 405, "PUT is not a reload")
+            equal(reload_raw(port, path=RELOAD + "/x")[0], 404, "the route has no subpaths")
+            status, raw = reload_raw(port, body={"ignored": True})
+            equal((status, raw), (200, b'{"changed":false}'), "a body does not change reload")
+            equal(snapshot(db), baseline, "the unchanged reload writes nothing")
+
+            # Every spelling of the same ordered configuration is the same
+            # effective configuration, however it is split over the manifests.
+            equivalents = [
+                ("old syntax", ["+incdir+inc", "+define+WIDE", "+define+WIDTH=7",
+                                "-flists/env.f", "src/top.sv", "src/sized.sv",
+                                "src/gone.sv", "-vlib/lib.sv"], env_lines),
+                ("spaced -I/-D", ["-I inc", "-D WIDE", "-D WIDTH=7", "-flists/env.f",
+                                  "src/top.sv", "src/sized.sv", "src/gone.sv",
+                                  "-vlib/lib.sv"], env_lines),
+                ("nested manifest", ["-flists/env.f", "src/top.sv", "src/sized.sv",
+                                     "src/gone.sv", "-vlib/lib.sv"],
+                 ["-Iinc", "-DWIDE", "-DWIDTH=7", "src/leaf.sv"]),
+            ]
+            for label, root_text, nested_text in equivalents:
+                write_lines(manifest, root_text)
+                write_lines(nested, nested_text)
+                reload(port, label, False)
+                equal(snapshot(db), baseline, f"{label}: an equivalent manifest writes nothing")
+                equal(module_inputs(db), inputs,
+                      f"{label}: an equivalent manifest keeps module_inputs")
+            root_lines = ["-flists/env.f", "src/top.sv", "src/sized.sv",
+                          "src/gone.sv", "-vlib/lib.sv"]
+            env_lines = ["-Iinc", "-DWIDE", "-DWIDTH=7", "src/leaf.sv"]
+
+            # A malformed manifest changes nothing, in memory or in SQLite.
+            for option in ("-I", "-D", "-D =1", "-D BAD-NAME=1", "-Xfoo", "-Imissing",
+                           "-f lists/missing.f"):
+                write_lines(manifest, [root_lines[0], option] + root_lines[1:])
+                reload_error(port, db, f"illegal option {option!r}",
+                             diagnostic="project.f:2:")
+            write_lines(manifest, root_lines)
+            write_lines(nested, env_lines)
+            manifest.rename(root / "project.f.bak")
+            reload_error(port, db, "missing root manifest", diagnostic="project.f")
+            (root / "project.f.bak").rename(manifest)
+            nested.rename(root / "lists" / "env.f.bak")
+            reload_error(port, db, "missing nested manifest", diagnostic="lists/env.f")
+            (root / "lists" / "env.f.bak").rename(nested)
+            reload(port, "restored after manifest errors", False)
+            equal(snapshot(db), baseline, "the restored manifest restores the baseline")
+
+            # Order is part of the configuration: swapping two definitions is a
+            # change even though both are still present.
+            write_lines(nested, ["-Iinc", "-DWIDTH=7", "-DWIDE", "src/leaf.sv"])
+            reload(port, "reordered defines", True)
+            equal(module_inputs(db), [], "a changed configuration clears module_inputs")
+            equal(width(port, "top", "din"), 8, "reordering keeps both definitions effective")
+
+            # A later -D of the same name wins, and a reload never elaborates:
+            # the stored graph keeps the old width until the next request.
+            write_lines(nested, ["-Iinc", "-DWIDE", "-DWIDTH=7", "-DWIDTH=9", "src/leaf.sv"])
+            reload(port, "repeated define", True)
+            equal(module_inputs(db), [], "a changed configuration clears module_inputs again")
+            equal(stored_width(db, "sized", "s"), 7, "reload leaves the stored graph alone")
+            equal(width(port, "sized", "s"), 9, "the later -D value wins on the next request")
+
+            # Removing a define changes the next analysis, not the reload.
+            write_lines(nested, ["-Iinc", "-DWIDTH=9", "src/leaf.sv"])
+            reload(port, "removed WIDE", True)
+            equal(stored_width(db, "top", "din"), 8, "top's stored graph is still the old one")
+            equal(width(port, "top", "din"), 4, "top takes the narrow branch on demand")
+
+            # A new source in the nested manifest is indexed but not analysed.
+            write_lines(nested, ["-Iinc", "-DWIDTH=9", "src/leaf.sv", "src/extra.sv"])
+            reload(port, "added nested source", True)
+            equal([(row[0], row[1]) for row in declaration_rows(db) if row[1] == "extra_mod"],
+                  [(sources["extra"][0].resolve(), "extra_mod")],
+                  "the new source enters the declaration index")
+            require("extra_mod" not in published_modules(db),
+                    "a reload must not publish a newly declared module")
+            equal(get(port, module_url("extra_mod"))["name"], "extra_mod",
+                  "the new source is analysed on demand")
+
+            # Removing an ordinary source prunes its module and cascade; its
+            # layout document survives and is no longer reachable.
+            root_lines.remove("src/gone.sv")
+            write_lines(manifest, root_lines)
+            reload(port, "removed ordinary source", True)
+            equal(module_count(db, "gone_mod"), 0, "the removed ordinary declaration is pruned")
+            equal([row for row in declaration_rows(db) if row[1] == "gone_mod"], [],
+                  "the removed module leaves the declaration index")
+            equal(layout_rows(db), documents, "removing a module keeps its layout")
+            expect_error(port, db, module_url("gone_mod"), 404,
+                         "a pruned module is 404")
+            expect_error(port, db, module_url("gone_mod") + "/layout", 404,
+                         "a pruned module's document is unreachable")
+
+            # A -v module is still published on demand; removing its source
+            # prunes it while its layout document survives.
+            equal(get(port, module_url("lib_mod"))["name"], "lib_mod",
+                  "a -v module is published on demand")
+            put_layout(port, "lib_mod", LIB_LAYOUT, "before -v removal")
+            documents = layout_rows(db)
+            equal([row[0] for row in documents], ["gone_mod", "lib_mod", "top"],
+                  "every layout document is still stored")
+            root_lines.remove("-vlib/lib.sv")
+            write_lines(manifest, root_lines)
+            reload(port, "removed -v source", True)
+            equal(module_count(db, "lib_mod"), 0, "the removed -v module is pruned")
+            equal([row for row in declaration_rows(db) if row[1] == "lib_mod"], [],
+                  "the removed -v declaration row is gone")
+            equal(layout_rows(db), documents, "removing a -v module keeps every layout")
+            expect_error(port, db, module_url("lib_mod"), 404,
+                         "the removed -v module is 404")
+            status, body = request(port, "GET", module_url("top") + "/layout")
+            equal((status, body), (200, TOP_LAYOUT), "the top document reads back unchanged")
+
+            # A write failure rolls the whole reload back, including the new
+            # manifest in memory; dropping the trigger and retrying completes it.
+            added_root = root_lines + ["src/added.sv"]
+            write_lines(manifest, added_root)
+            with closing(sqlite3.connect(db)) as conn, conn:
+                conn.executescript("""
+                    CREATE TRIGGER fail_reload BEFORE INSERT ON module_declarations
+                    BEGIN SELECT RAISE(ABORT, 'fixture write failure'); END;
+                """)
+            injected = snapshot(db)
+            status, raw = reload_raw(port)
+            equal(status, 500, f"write failure status ({raw!r})")
+            body = json.loads(raw)
+            equal(set(body), {"error"}, "write failure body shape")
+            require(isinstance(body["error"], str) and body["error"].strip(),
+                    f"write failure diagnostic: {body!r}")
+            equal(snapshot(db), injected, "the failed reload rolls every change back")
+            with closing(sqlite3.connect(db)) as conn, conn:
+                conn.execute("DROP TRIGGER fail_reload")
+            reload(port, "retry after the write failure", True)
+            equal([(row[0], row[1]) for row in declaration_rows(db)
+                   if row[1] == "added_mod"],
+                  [(sources["added"][0].resolve(), "added_mod")],
+                  "the retry applies the manifest the failed reload could not")
+            require("added_mod" not in published_modules(db),
+                    "the recovered reload still does not elaborate")
+            equal(layout_rows(db), documents, "the retry keeps every layout")
+
+
+def test_reload_library_takeover(executable):
+    """An ordinary module kept by `-v` evidence is pruned when the `-v` goes.
+
+    The modules were published from ordinary sources, so their rows keep those
+    sources as their publishers.  A reload then removes both ordinary sources
+    while two `-v` files still declare the same names, which keeps the modules.
+    One `-v` file is admitted through another of its modules, the other is
+    never admitted; after the `-v` sources go, both modules and their
+    declaration rows must be cleaned while their layouts stay.  This proves the
+    reload's temporary table evidence works for admitted and unadmitted `-v`
+    text alike.
+    """
+    with tempfile.TemporaryDirectory(prefix="live-schematic-reload-takeover-") as directory:
+        root = Path(directory).resolve()
+        (root / "src").mkdir()
+        (root / "lib").mkdir()
+        top = root / "src" / "top.sv"
+        top2 = root / "src" / "top2.sv"
+        keep = root / "src" / "keep.sv"
+        unadmitted = root / "lib" / "unadmitted.sv"
+        admitted = root / "lib" / "admitted.sv"
+        top.write_text("module top(input logic d, output logic q);\n"
+                       "    assign q = d;\nendmodule\n", encoding="utf-8")
+        top2.write_text("module top2(input logic d, output logic q);\n"
+                        "    assign q = d;\nendmodule\n", encoding="utf-8")
+        keep.write_text("module keep(input logic d, output logic q);\n"
+                        "    assign q = d;\nendmodule\n", encoding="utf-8")
+        unadmitted.write_text("module top(input logic d, output logic q);\n"
+                              "    assign q = ~d;\nendmodule\n", encoding="utf-8")
+        admitted.write_text("module lib_mod(input logic d, output logic q);\n"
+                            "    assign q = d;\nendmodule\n"
+                            "module top2(input logic d, output logic q);\n"
+                            "    assign q = ~d;\nendmodule\n", encoding="utf-8")
+        manifest = root / "project.f"
+        write_lines(manifest, ["src/top.sv", "src/top2.sv", "src/keep.sv"])
+        db = root / "project.db"
+        with service(executable, root, manifest.relative_to(root), db) as port:
+            warm(port, "top", "top2")
+            put_layout(port, "top", TOP_LAYOUT, "takeover")
+            put_layout(port, "top2", TOP_LAYOUT, "takeover")
+            documents = layout_rows(db)
+            # Both ordinary sources leave the list; the -v files that still
+            # declare the same names arrive in the same reload.
+            write_lines(manifest, ["src/keep.sv", "-vlib/unadmitted.sv",
+                                   "-vlib/admitted.sv"])
+            reload(port, "ordinary tops replaced by -v declarations", True)
+            equal(module_count(db, "top"), 1,
+                  "the unadmitted -v text still declares top, so it stays")
+            equal(module_count(db, "top2"), 1,
+                  "the second -v text still declares top2, so it stays")
+            equal([row for row in declaration_rows(db) if row[1] == "top"], [],
+                  "an unadmitted -v file contributes no declaration row")
+            # Admit only admitted.sv through another of its modules.
+            equal(get(port, module_url("lib_mod"))["name"], "lib_mod",
+                  "the -v helper module is published on demand")
+            equal([row for row in declaration_rows(db) if row[1] == "top"], [],
+                  "top's -v file is still unadmitted")
+            equal([row for row in declaration_rows(db) if row[1] == "top2"],
+                  [(admitted.resolve(), "top2", 1)],
+                  "the admitted -v file backfills top2's library declaration")
+            # Removing the unadmitted file alone cleans top and leaves top2.
+            write_lines(manifest, ["src/keep.sv", "-vlib/admitted.sv"])
+            reload(port, "removed the unadmitted -v declaration", True)
+            equal([row for row in declaration_rows(db) if row[1] == "top"], [],
+                  "the unadmitted -v declaration row is absent")
+            equal(module_count(db, "top"), 0,
+                  "top has no remaining declaration and its module is cleaned")
+            equal(module_count(db, "top2"), 1,
+                  "the admitted -v declaration still holds top2")
+            # Removing the admitted file cleans the other held module too.
+            write_lines(manifest, ["src/keep.sv"])
+            reload(port, "removed the admitted -v declaration", True)
+            equal([row for row in declaration_rows(db) if row[1] == "top2"], [],
+                  "the admitted -v declaration row is gone")
+            equal(module_count(db, "top2"), 0, "top2 is cleaned once its -v text is gone")
+            equal(module_count(db, "lib_mod"), 0, "the removed -v helper is cleaned")
+            equal(layout_rows(db), documents, "the cleaned modules keep their layouts")
+
+
 def main():
     parser = argparse.ArgumentParser()
     parser.add_argument("--executable", required=True, type=Path)
-    test_preprocess(parser.parse_args().executable.resolve())
+    executable = parser.parse_args().executable.resolve()
+    test_preprocess(executable)
+    test_reload(executable)
+    test_reload_library_takeover(executable)
     print("preprocess and include tests passed")
 
 

@@ -42,8 +42,12 @@ std::filesystem::path normalized(const std::filesystem::path& path) {
 SourceRange source_range(slang::SourceRange range, const slang::SourceManager& sources) {
     auto start = range.start();
     auto end = range.end();
-    // Prefer the original file location: expanded locations point at the
-    // including file for macro arguments, which would confuse line ranges.
+    // Tokens produced by a macro live in a virtual buffer with no full path.
+    // Map them back to the real call site where the macro was expanded.
+    if (sources.isMacroLoc(start)) start = sources.getFullyExpandedLoc(start);
+    if (sources.isMacroLoc(end)) end = sources.getFullyExpandedLoc(end);
+    // Keep the original file location for cross-buffer endpoints; expanding
+    // macro arguments here would collapse their line ranges.
     if (start.buffer() != end.buffer()) {
         start = sources.getFullyExpandedLoc(start);
         end = sources.getFullyExpandedLoc(end);

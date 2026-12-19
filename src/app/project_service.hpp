@@ -29,6 +29,18 @@ public:
     // read is the 422.
     void rescan();
 
+    // Re-reads the root and every nested `-f` file list from disk. Only a change
+    // to the effective configuration (include directories, defines, ordinary
+    // sources and `-v` files, each in order) counts: an equivalent rewrite of
+    // the list answers false and touches nothing. On a change, the new source
+    // and `-v` snapshots and their declarations are read and scanned inside the
+    // lock before any write, then installed by one Storage::reload transaction;
+    // the in-memory snapshots switch only after it commits, so a read failure
+    // (422), a SQLite failure (500) or any other error leaves both the database
+    // and the served state exactly as they were. Nothing is elaborated here.
+    // Returns whether the effective configuration changed.
+    bool reload();
+
     nlohmann::json module(const std::string& name,
                           const std::map<std::string, std::string>& parameters = {});
     nlohmann::json module_source(const std::string& name);
@@ -80,6 +92,7 @@ private:
     // Re-reads a source from disk when its mtime moved since the cached snapshot.
     static void refresh(SourceSnapshot& snapshot);
 
+    std::filesystem::path filelist_path_;
     Filelist filelist_;
     std::vector<SourceSnapshot> sources_;  // ordinary design units, in file-list order
     std::vector<SourceSnapshot> library_;  // `-v` files, parsed only when a closure reaches them

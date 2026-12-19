@@ -81,6 +81,30 @@ void read_list(const fs::path& filelist, std::vector<fs::path>& active, Filelist
     if (!input) throw std::runtime_error("cannot read file list: " + filelist.string());
     active.push_back(filelist);
     std::size_t line_number = 0;
+    const auto is_identifier = [](const std::string& name) {
+        if (name.empty()) return false;
+        const auto start = [](char value) {
+            return (value >= 'a' && value <= 'z') || (value >= 'A' && value <= 'Z') || value == '_';
+        };
+        if (!start(name.front())) return false;
+        for (const auto value : name) {
+            if (!start(value) && (value < '0' || value > '9') && value != '$') return false;
+        }
+        return true;
+    };
+    // Adds one macro definition. A later definition of the same macro replaces
+    // the earlier one in place; `-D` and `+define+` share this one ordered list
+    // and the same identifier rule, so both spellings are interchangeable.
+    const auto add_define = [&](std::string item) {
+        const auto name = item.substr(0, item.find('='));
+        if (!is_identifier(name)) fail(filelist, line_number, "invalid define: " + item);
+        const auto previous = std::find_if(result.defines.begin(), result.defines.end(),
+                                           [&](const std::string& define) {
+                                               return define.substr(0, define.find('=')) == name;
+                                           });
+        if (previous == result.defines.end()) result.defines.push_back(std::move(item));
+        else *previous = std::move(item);
+    };
     for (std::string line; std::getline(input, line);) {
         ++line_number;
         if (line_number == 1 && line.compare(0, 3, "\xef\xbb\xbf") == 0) line.erase(0, 3);
@@ -105,14 +129,26 @@ void read_list(const fs::path& filelist, std::vector<fs::path>& active, Filelist
             // Later definitions of the same macro win, matching simulator
             // command-line behavior; the order is otherwise preserved.
             for (auto& item : split_plus(value, filelist, line_number, "define")) {
-                const auto name = item.substr(0, item.find('='));
-                const auto previous = std::find_if(result.defines.begin(), result.defines.end(),
-                                                   [&](const std::string& define) {
-                                                       return define.substr(0, define.find('=')) == name;
-                                                   });
-                if (previous == result.defines.end()) result.defines.push_back(std::move(item));
-                else *previous = std::move(item);
+                add_define(std::move(item));
             }
+        } else if (entry.rfind("-I", 0) == 0) {
+            // `-I <dir>` and `-Idir` take exactly one directory; a plus sign or
+            // a space belongs to the path rather than separating more entries.
+            const auto value = option_value(entry, "-I");
+            if (value.empty()) fail(filelist, line_number, "missing include directory for -I");
+            const auto directory = path_from_utf8(value);
+            std::error_code error;
+            if (error || !fs::is_directory(fs::status(directory, error))) {
+                fail(filelist, line_number, "cannot read include directory: " + value + error_text(error));
+            }
+            const auto normalized = fs::canonical(directory, error);
+            if (error) fail(filelist, line_number, "cannot normalize include directory: " + value);
+            result.include_dirs.push_back(normalized);
+        } else if (entry.rfind("-D", 0) == 0) {
+            // `-D NAME[=value]` and `-DNAME[=value]` take exactly one definition.
+            const auto value = option_value(entry, "-D");
+            if (value.empty()) fail(filelist, line_number, "missing define for -D");
+            add_define(value);
         } else if (const auto value = option_value(entry, "-f"); !value.empty()) {
             // Inside a v list, `-f` names another v list to include; the -f
             // command-line argument that names the top v list is not this.

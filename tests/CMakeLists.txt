@@ -10,7 +10,8 @@ add_test(
 set_tests_properties(backend_coralnpu_checkout PROPERTIES
     FIXTURES_SETUP coralnpu
     TIMEOUT 600
-    LABELS setup)
+    LABELS setup
+    SKIP_RETURN_CODE 77)
 
 add_test(
     NAME backend_input_contract
@@ -24,7 +25,21 @@ add_test(
             --executable $<TARGET_FILE:live-schematic-inputs> --coral)
 set_tests_properties(backend_coralnpu_manifest PROPERTIES
     FIXTURES_REQUIRED coralnpu
-    TIMEOUT 120)
+    TIMEOUT 120
+    SKIP_RETURN_CODE 77)
+
+# The skip convention is part of the contract: a missing or unfetchable
+# CoralNPU checkout must make CTest report Skipped, not Passed.  This test
+# forces the unavailable path and checks both the scripts' return codes and
+# the skip properties CTest was configured with.
+add_test(
+    NAME backend_coralnpu_skip_contract
+    COMMAND ${Python3_EXECUTABLE} ${CMAKE_CURRENT_SOURCE_DIR}/test_inputs.py
+            --executable $<TARGET_FILE:live-schematic-inputs>
+            --verify-skip
+            --ctest "${CMAKE_CTEST_COMMAND}"
+            --build-dir "${CMAKE_BINARY_DIR}")
+set_tests_properties(backend_coralnpu_skip_contract PROPERTIES TIMEOUT 60)
 
 if(TARGET live-schematic-backend)
     add_test(
@@ -54,12 +69,18 @@ if(TARGET live-schematic-backend)
                 --executable $<TARGET_FILE:live-schematic-backend>)
     set_tests_properties(backend_coralnpu_graph PROPERTIES
         FIXTURES_REQUIRED coralnpu
-        TIMEOUT 180)
+        TIMEOUT 180
+        SKIP_RETURN_CODE 77)
     add_test(
         NAME backend_preprocess
         COMMAND ${Python3_EXECUTABLE} ${CMAKE_CURRENT_SOURCE_DIR}/test_preprocess.py
                 --executable $<TARGET_FILE:live-schematic-backend>)
     set_tests_properties(backend_preprocess PROPERTIES TIMEOUT 120)
+    add_test(
+        NAME backend_macro_source_ranges
+        COMMAND ${Python3_EXECUTABLE} ${CMAKE_CURRENT_SOURCE_DIR}/test_macro_source_ranges.py
+                --executable $<TARGET_FILE:live-schematic-backend>)
+    set_tests_properties(backend_macro_source_ranges PROPERTIES TIMEOUT 120)
     add_test(
         NAME backend_parameter_variants
         COMMAND ${Python3_EXECUTABLE} ${CMAKE_CURRENT_SOURCE_DIR}/test_parameter_variants.py

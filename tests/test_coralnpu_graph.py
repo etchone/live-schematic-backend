@@ -22,6 +22,7 @@ from test_startup_query import check_source, equal, get, named, require, service
 
 
 CORAL_REVISION = coralnpu_fixture.REVISION
+SKIP_RETURN_CODE = 77
 RTL = Path("hdl/verilog/rvv")
 SOURCES = (
     RTL / "design/Aligner.sv",
@@ -302,7 +303,7 @@ def test_coralnpu_graph(executable, coral_root):
         restart(executable, project, manifest, db, repeated)
 
 
-def main():
+def main() -> int:
     parser = argparse.ArgumentParser()
     parser.add_argument("--executable", type=Path, required=True)
     args = parser.parse_args()
@@ -310,10 +311,11 @@ def main():
         coral_root = coralnpu_fixture.ready()
     except coralnpu_fixture.Unavailable as error:
         print(f"SKIP: CoralNPU REST graph tests: {error}", file=sys.stderr)
-        return
+        return SKIP_RETURN_CODE
     test_coralnpu_graph(args.executable.resolve(), coral_root)
     print("CoralNPU REST graph tests passed")
+    return 0
 
 
 if __name__ == "__main__":
-    main()
+    raise SystemExit(main())

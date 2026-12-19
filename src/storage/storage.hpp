@@ -75,6 +75,30 @@ public:
     void rescan(const std::vector<SourceDeclaration>& ordinary,
                 const std::set<std::string>& library,
                 const std::set<std::filesystem::path>& expired);
+    // Re-reads the project file list's effective state in one transaction.
+    // `sources` holds the ordinary snapshots and `library` the `-v` snapshots
+    // the reloaded list loaded; `declarations` holds their scanned declarations,
+    // with from_library set for the `-v` files. The declaration index is rebuilt
+    // exactly: ordinary rows come from `declarations`, and a `-v` file keeps its
+    // rows only when it was admitted before and is still listed, with the names
+    // its new text declares.
+    // A module that the old index proved (some row declared its name) is removed
+    // when no reloaded ordinary or `-v` text declares the name any more; its
+    // analysis data cascades, while its layout and source files stay. Matching
+    // by name keeps this true after a declaration moved between files, even when
+    // the module row still names a file that has since left the list. A module
+    // kept only by an unadmitted `-v` text adds no index row, so its proof is
+    // carried in the connection's temp database across reloads until a real
+    // declaration, admission or removal clears it. Modules that no index or
+    // proof ever attributed (a header declaration) are never candidates.
+    // `configuration` replaces analysis_config, and a differing
+    // configuration clears every module_inputs record so each variant
+    // re-analyses on its next request. Unreferenced source files that left the
+    // project are dropped. A SQLite failure rolls the whole transaction back.
+    void reload(const std::string& configuration,
+                const std::vector<SourceSnapshot>& sources,
+                const std::vector<SourceSnapshot>& library,
+                const std::vector<SourceDeclaration>& declarations);
     // The source file the declaration index says declares this module, ordered
     // by path when a name is declared more than once; empty when no row exists.
     // A module declared in a header has no index row, because headers are never
