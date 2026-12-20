@@ -121,8 +121,16 @@ public:
     void set_configuration(const std::string& configuration);
     nlohmann::json module(const std::string& name,
                           const std::map<std::string, std::string>& parameters = {}) const;
-    nlohmann::json module_source(const std::string& name) const;
-    nlohmann::json instance_source(const std::string& module, const std::string& instance) const;
+    nlohmann::json module_source(const std::string& name,
+                                 const std::map<std::string, std::string>& parameters = {}) const;
+    nlohmann::json instance_source(const std::string& module, const std::string& instance,
+                                   const std::map<std::string, std::string>& parameters = {}) const;
+    nlohmann::json port_source(const std::string& module, const std::string& port,
+                               const std::map<std::string, std::string>& parameters = {}) const;
+    nlohmann::json net_source(const std::string& module, const std::string& net,
+                              const std::map<std::string, std::string>& parameters = {}) const;
+    nlohmann::json block_source(const std::string& module, const std::string& block,
+                                const std::map<std::string, std::string>& parameters = {}) const;
 
     // Logic blocks and their attribution are defined by REST only; RTL analysis
     // never produces them. Reparse rebinds them by module variant and name.

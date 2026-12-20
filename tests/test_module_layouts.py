@@ -325,7 +325,8 @@ def check_initial(port, db):
     for name, row in instances.items():
         equal(set(row), {"name", "target", "parameters", "source"}, f"{name} instance fields")
     for name, row in named(graph["nets"], "top nets").items():
-        equal(set(row), {"name", "data_type", "bit_width", "endpoints"}, f"{name} net fields")
+        equal(set(row), {"name", "data_type", "bit_width", "endpoints", "source"},
+              f"{name} net fields")
     expect_version(db)
 
 

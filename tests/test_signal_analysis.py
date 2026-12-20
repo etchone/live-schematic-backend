@@ -149,7 +149,7 @@ def check_graph(port, db, source, offset=0, documents=None):
     nets = by_name(graph["nets"], "nets")
     net = nets["a"]
     equal(net["data_type"], "wire", "output net type")
-    equal(set(net), {"name", "data_type", "bit_width", "endpoints"},
+    equal(set(net), {"name", "data_type", "bit_width", "endpoints", "source"},
           "net fields without a layout")
     equal(graph["layout"], documents, "signals layout document")
     endpoints = objects(net["endpoints"], "a endpoints")

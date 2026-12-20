@@ -81,7 +81,10 @@ SCHEMA_COLUMNS = {
     "instances": {"id", "module_id", "name", "kind", "parent_instance_id", "target_module_name",
                   "target_module_id", "file_id", "start_line", "end_line",
                   "target_parameters"},
-    "nets": {"id", "module_id", "name", "data_type", "bit_width"},
+    "nets": {"id", "module_id", "name", "data_type", "bit_width",
+             "file_id", "start_line", "end_line"},
+    "module_ports": {"module_id", "name", "direction", "net_id",
+                     "file_id", "start_line", "end_line"},
     "functional_blocks": {"id", "module_id", "name", "kind", "file_id", "start_line", "end_line",
                           "domain_id"},
     "clock_domains": {"id", "module_id", "clock", "edge", "reset", "reset_edge",
@@ -220,7 +223,7 @@ def check_nets(graph, g_iterations):
         equal(nets[name]["bit_width"], 1, f"{name} bit width")
         equal(nets[name]["data_type"], "logic", f"{name} data type")
         # A layout is a whole-module document now, so a net carries none.
-        equal(set(nets[name]), {"name", "data_type", "bit_width", "endpoints"},
+        equal(set(nets[name]), {"name", "data_type", "bit_width", "endpoints", "source"},
               f"{name} net fields")
     return nets
 

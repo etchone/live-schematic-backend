@@ -43,8 +43,16 @@ public:
 
     nlohmann::json module(const std::string& name,
                           const std::map<std::string, std::string>& parameters = {});
-    nlohmann::json module_source(const std::string& name);
-    nlohmann::json instance_source(const std::string& module, const std::string& instance);
+    nlohmann::json module_source(const std::string& name,
+                                 const std::map<std::string, std::string>& parameters = {});
+    nlohmann::json instance_source(const std::string& module, const std::string& instance,
+                                   const std::map<std::string, std::string>& parameters = {});
+    nlohmann::json port_source(const std::string& module, const std::string& port,
+                               const std::map<std::string, std::string>& parameters = {});
+    nlohmann::json net_source(const std::string& module, const std::string& net,
+                              const std::map<std::string, std::string>& parameters = {});
+    nlohmann::json block_source(const std::string& module, const std::string& block,
+                                const std::map<std::string, std::string>& parameters = {});
     nlohmann::json logic_blocks(const std::string& module,
                                 const std::map<std::string, std::string>& parameters = {});
     nlohmann::json create_logic_block(const std::string& module,

@@ -46,10 +46,10 @@ endmodule
 """
 LISTENING = re.compile(r"^Listening on 127\.0\.0\.1:(\d+)\r?\n", re.MULTILINE)
 
-# The on-demand node raises the schema to 10: `module_declarations.from_library`
-# and the new `module_inputs` table, which records the files one module variant
-# was computed from.
-SCHEMA_VERSION = 10
+# Source ranges raise the schema to 11: `nets` and `module_ports` gain nullable
+# `file_id`, `start_line`, and `end_line` columns, and every module graph port
+# and net carries a `source` object or null.
+SCHEMA_VERSION = 11
 GUARDED_TABLES = {"source_files", "modules", "instances", "nets", "module_ports",
                   "net_endpoints", "clock_domains", "functional_blocks", "block_accesses",
                   "logic_blocks", "logic_block_members", "module_layouts",
@@ -196,13 +196,22 @@ def check_graph(port, db, top, leaf, offset=0, documents=None):
     equal(graph_leaf["instances"], [], "leaf instances")
     named(graph_leaf["nets"], "leaf nets")
 
-    for data, directions in (
-        (graph, {"stimulus": "input", "result": "output"}),
-        (graph_leaf, {"din": "input", "dout": "output"}),
+    for data, url, file, directions, lines, shift in (
+        (graph, top_url, top, {"stimulus": "input", "result": "output"},
+         {"stimulus": 3, "result": 4}, offset),
+        (graph_leaf, leaf_url, leaf, {"din": "input", "dout": "output"},
+         {"din": 3, "dout": 4}, 0),
     ):
         ports = named(data["ports"], f"{data['name']} ports")
         equal({name: row["direction"] for name, row in ports.items()}, directions,
               f"{data['name']} port directions")
+        for name, row in ports.items():
+            equal(set(row), {"name", "direction", "bit_width", "source"},
+                  f"{data['name']} port {name} fields")
+            check_source(row["source"], db, file, lines[name] + shift,
+                         lines[name] + shift, f"{data['name']} port {name} source")
+            equal(get(port, f"{url}/ports/{name}/source"), row["source"],
+                  f"{data['name']} port {name} /source response")
 
     instances = named(graph["instances"], "top instances")
     ranges = {"u_named": (8, 11), "u_positional": (12, 12), "u_tail": (13, 13)}
@@ -218,17 +227,32 @@ def check_graph(port, db, top, leaf, offset=0, documents=None):
 
     equal(graph["layout"], documents, "top layout document")
     nets = named(graph["nets"], "top nets")
-    for name, kind, driver, consumer in (
-        ("relay_wire", "wire", "u_named", "u_positional"),
-        ("relay_logic", "logic", "u_positional", "u_tail"),
+    for name, kind, driver, consumer, line in (
+        ("relay_wire", "wire", "u_named", "u_positional", 6),
+        ("relay_logic", "logic", "u_positional", "u_tail", 7),
     ):
         row = nets[name]
         equal(row["data_type"], kind, f"{name} data type")
-        equal(set(row), {"name", "data_type", "bit_width", "endpoints"}, f"{name} net fields")
+        equal(set(row), {"name", "data_type", "bit_width", "endpoints", "source"},
+              f"{name} net fields")
+        check_source(row["source"], db, top, line + offset, line + offset, f"{name} source")
+        equal(get(port, f"{top_url}/nets/{name}/source"), row["source"],
+              f"{name} /source response")
         require(isinstance(row["endpoints"], list), f"{name} endpoints must be an array")
         actual = Counter((end["instance"], end["port"], end["role"]) for end in row["endpoints"])
         expected = Counter([(driver, "dout", "driver"), (consumer, "din", "consumer")])
         equal(actual, expected, f"{name} endpoints")
+    # A top-level port's own net points at the same declaration line as its port.
+    for url, data, file, lines, shift in (
+        (top_url, graph, top, {"stimulus": 3, "result": 4}, offset),
+        (leaf_url, graph_leaf, leaf, {"din": 3, "dout": 4}, 0),
+    ):
+        all_nets = named(data["nets"], f"{data['name']} nets")
+        for name, line in lines.items():
+            check_source(all_nets[name]["source"], db, file, line + shift, line + shift,
+                         f"{data['name']} port net {name} source")
+            equal(get(port, f"{url}/nets/{name}/source"), all_nets[name]["source"],
+                  f"{data['name']} port net {name} /source response")
 
 
 def query(db, statement, args=()):
@@ -543,7 +567,9 @@ def test_version_guard(executable):
         (cwd / "guard.sv").write_text(VERSION_GUARD_SOURCE, encoding="utf-8")
         manifest = cwd / "guard.f"
         manifest.write_text("guard.sv\n", encoding="utf-8")
-        for version in (7, 9, 99):
+        # Every schema but the current one is rejected, including the previous
+        # version 10 that this node supersedes.
+        for version in (7, 9, 10, 99):
             check_version_guard(executable, cwd, manifest, version)
 
 

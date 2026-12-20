@@ -82,6 +82,11 @@ if(TARGET live-schematic-backend)
                 --executable $<TARGET_FILE:live-schematic-backend>)
     set_tests_properties(backend_macro_source_ranges PROPERTIES TIMEOUT 120)
     add_test(
+        NAME backend_source_ranges
+        COMMAND ${Python3_EXECUTABLE} ${CMAKE_CURRENT_SOURCE_DIR}/test_source_ranges.py
+                --executable $<TARGET_FILE:live-schematic-backend>)
+    set_tests_properties(backend_source_ranges PROPERTIES TIMEOUT 180)
+    add_test(
         NAME backend_parameter_variants
         COMMAND ${Python3_EXECUTABLE} ${CMAKE_CURRENT_SOURCE_DIR}/test_parameter_variants.py
                 --executable $<TARGET_FILE:live-schematic-backend>)

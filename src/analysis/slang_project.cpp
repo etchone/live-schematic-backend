@@ -71,6 +71,37 @@ std::string direction(ArgumentDirection value) {
     return "inout";
 }
 
+bool located(const SourceRange& range) {
+    return !range.file.empty() && range.start_line >= 1 && range.end_line >= range.start_line;
+}
+
+std::optional<SourceRange> syntax_source(const slang::syntax::SyntaxNode* syntax,
+                                         const slang::SourceManager& sources) {
+    if (!syntax) return std::nullopt;
+    auto range = source_range(syntax->sourceRange(), sources);
+    return located(range) ? std::optional<SourceRange>(range) : std::nullopt;
+}
+
+std::optional<SourceRange> location_source(slang::SourceLocation location,
+                                           const slang::SourceManager& sources) {
+    if (!location || location == slang::SourceLocation::NoLocation) return std::nullopt;
+    auto range = source_range({location, location}, sources);
+    return located(range) ? std::optional<SourceRange>(range) : std::nullopt;
+}
+
+std::optional<SourceRange> symbol_source(const Symbol& symbol, const slang::SourceManager& sources) {
+    if (auto range = syntax_source(symbol.getSyntax(), sources)) return range;
+    return location_source(symbol.location, sources);
+}
+
+std::optional<SourceRange> port_source(const PortSymbol& port, const slang::SourceManager& sources) {
+    if (port.internalSymbol) {
+        if (auto range = syntax_source(port.internalSymbol->getSyntax(), sources)) return range;
+    }
+    if (auto range = syntax_source(port.getSyntax(), sources)) return range;
+    return location_source(port.location, sources);
+}
+
 int bit_width(const Type& type) {
     const auto width = type.isIntegral() ? type.getBitWidth() : 0;
     return width <= static_cast<unsigned>(std::numeric_limits<int>::max()) ? static_cast<int>(width) : 0;
@@ -94,7 +125,7 @@ std::map<std::string, std::string> parameter_map(const InstanceBodySymbol& body,
     return result;
 }
 
-Net net(const ValueSymbol& symbol, std::string name) {
+Net net(const ValueSymbol& symbol, std::string name, const slang::SourceManager& sources) {
     const auto& type = symbol.getType();
     const auto* syntax = symbol.getDeclaredType()->getTypeSyntax();
     auto text = type.toString();
@@ -109,7 +140,7 @@ Net net(const ValueSymbol& symbol, std::string name) {
             text = std::string(net_type) + ' ' + text;
         }
     }
-    return {std::move(name), std::move(text), bit_width(type)};
+    return {std::move(name), std::move(text), bit_width(type), symbol_source(symbol, sources)};
 }
 
 // A symbol's path relative to the elaborated module body. Generate blocks and
@@ -222,7 +253,7 @@ Module build_module(const InstanceBodySymbol& body, const slang::SourceManager& 
         auto name = local_name(symbol, body);
         nets.insert(name);
         names.emplace(&symbol, name);
-        module.nets.push_back(net(symbol.as<ValueSymbol>(), std::move(name)));
+        module.nets.push_back(net(symbol.as<ValueSymbol>(), std::move(name), sources));
     });
     // Reset and enable candidates must be an input port, so the symbols behind
     // each input port are collected along with the net names: an internal
@@ -231,7 +262,8 @@ Module build_module(const InstanceBodySymbol& body, const slang::SourceManager& 
     for (const auto* symbol : body.getPortList()) {
         if (symbol->kind != SymbolKind::Port || symbol->name.empty()) continue;
         const auto& port = symbol->as<PortSymbol>();
-        module.ports.push_back({std::string(port.name), direction(port.direction)});
+        const auto source = port_source(port, sources);
+        module.ports.push_back({std::string(port.name), direction(port.direction), source});
         if (port.direction == ArgumentDirection::In) {
             // A simple port names its internal net directly; an expression port
             // contributes every net its expression references.
@@ -242,7 +274,8 @@ Module build_module(const InstanceBodySymbol& body, const slang::SourceManager& 
             }
         }
         if (nets.insert(std::string(port.name)).second) {
-            module.nets.push_back({std::string(port.name), port.getType().toString(), bit_width(port.getType())});
+            module.nets.push_back({std::string(port.name), port.getType().toString(), bit_width(port.getType()),
+                                   std::move(source)});
         }
     }
     walk_scope(body, [&](const Symbol& symbol) {

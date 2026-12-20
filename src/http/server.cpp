@@ -149,13 +149,34 @@ void serve(ProjectService& service, std::uint16_t port) {
         return graph.is_null() ? missing() : found(std::move(graph));
     }));
     Rest::Routes::Get(router, "/api/modules/:name/source", get_route([&service](const Rest::Request& request) {
-        auto source = service.module_source(request.param(":name").as<std::string>());
+        auto source = service.module_source(request.param(":name").as<std::string>(),
+                                            query_parameters(request));
         return source.is_null() ? missing() : found(std::move(source));
     }));
     Rest::Routes::Get(router, "/api/modules/:name/instances/:instance/source", get_route([&service](const Rest::Request& request) {
         // Hierarchical names carry array indexes such as g%5B0%5D.u.
         auto source = service.instance_source(request.param(":name").as<std::string>(),
-                                              url_decode(request.param(":instance").as<std::string>()));
+                                              url_decode(request.param(":instance").as<std::string>()),
+                                              query_parameters(request));
+        return source.is_null() ? missing() : found(std::move(source));
+    }));
+    Rest::Routes::Get(router, "/api/modules/:name/ports/:port/source", get_route([&service](const Rest::Request& request) {
+        auto source = service.port_source(request.param(":name").as<std::string>(),
+                                          url_decode(request.param(":port").as<std::string>()),
+                                          query_parameters(request));
+        return source.is_null() ? missing() : found(std::move(source));
+    }));
+    Rest::Routes::Get(router, "/api/modules/:name/nets/:net/source", get_route([&service](const Rest::Request& request) {
+        // Hierarchical net names carry array indexes and generate scopes.
+        auto source = service.net_source(request.param(":name").as<std::string>(),
+                                         url_decode(request.param(":net").as<std::string>()),
+                                         query_parameters(request));
+        return source.is_null() ? missing() : found(std::move(source));
+    }));
+    Rest::Routes::Get(router, "/api/modules/:name/blocks/:block/source", get_route([&service](const Rest::Request& request) {
+        auto source = service.block_source(request.param(":name").as<std::string>(),
+                                           url_decode(request.param(":block").as<std::string>()),
+                                           query_parameters(request));
         return source.is_null() ? missing() : found(std::move(source));
     }));
     Rest::Routes::Get(router, "/api/modules/:name/logic-blocks", get_route([&service](const Rest::Request& request) {

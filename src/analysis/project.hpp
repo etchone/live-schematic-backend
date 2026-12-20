@@ -2,6 +2,7 @@
 
 #include <filesystem>
 #include <map>
+#include <optional>
 #include <stdexcept>
 #include <string>
 #include <string_view>
@@ -23,10 +24,14 @@ struct SourceRange {
     int start_line, end_line;
 };
 
-struct Port { std::string name, direction; };
+struct Port {
+    std::string name, direction;
+    std::optional<SourceRange> source;
+};
 struct Net {
     std::string name, data_type;
     int bit_width = 0;  // Zero denotes an unknown bit width.
+    std::optional<SourceRange> source;
 };
 // parameters is the bound target body's non-local parameter mapping.
 struct Instance {

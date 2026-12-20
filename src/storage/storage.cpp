@@ -118,7 +118,10 @@ private:
 };
 
 // One current schema. Development databases are squashed rather than migrated:
-// any user_version other than 0 (new file) or 10 (this schema) is rejected.
+// any user_version other than 0 (new file) or 11 (this schema) is rejected.
+// Version 11 adds optional source ranges to nets and module_ports: file_id is
+// nullable and, when present, refers to the published source file together with
+// start_line and end_line; all three are null or all three are set.
 // Version 10 adds module_inputs: the files and mtimes one module variant was
 // computed from, which is what makes a request reparse an expired variant, and
 // analysis_config: the include environment and file sets behind the library,
@@ -168,12 +171,22 @@ CREATE TABLE nets (
     id INTEGER PRIMARY KEY, module_id INTEGER NOT NULL REFERENCES modules(id) ON DELETE CASCADE,
     name TEXT NOT NULL, data_type TEXT NOT NULL,
     bit_width INTEGER CHECK (bit_width IS NULL OR (typeof(bit_width) = 'integer' AND bit_width > 0)),
-    UNIQUE(module_id, name)
+    file_id INTEGER REFERENCES source_files(id) ON DELETE CASCADE,
+    start_line INTEGER, end_line INTEGER,
+    UNIQUE(module_id, name),
+    CHECK ((file_id IS NULL) = (start_line IS NULL) AND (file_id IS NULL) = (end_line IS NULL)),
+    CHECK (start_line IS NULL OR (typeof(start_line) = 'integer' AND typeof(end_line) = 'integer'
+                                  AND start_line >= 1 AND start_line <= end_line))
 );
 CREATE TABLE module_ports (
     module_id INTEGER NOT NULL REFERENCES modules(id) ON DELETE CASCADE,
     name TEXT NOT NULL, direction TEXT NOT NULL, net_id INTEGER REFERENCES nets(id) ON DELETE SET NULL,
-    PRIMARY KEY(module_id, name)
+    file_id INTEGER REFERENCES source_files(id) ON DELETE CASCADE,
+    start_line INTEGER, end_line INTEGER,
+    PRIMARY KEY(module_id, name),
+    CHECK ((file_id IS NULL) = (start_line IS NULL) AND (file_id IS NULL) = (end_line IS NULL)),
+    CHECK (start_line IS NULL OR (typeof(start_line) = 'integer' AND typeof(end_line) = 'integer'
+                                  AND start_line >= 1 AND start_line <= end_line))
 );
 CREATE TABLE net_endpoints (
     id INTEGER PRIMARY KEY, net_id INTEGER NOT NULL REFERENCES nets(id) ON DELETE CASCADE,
@@ -272,7 +285,7 @@ CREATE TABLE module_layouts (
     updated_at  INTEGER NOT NULL,
     PRIMARY KEY (module_name, parameters)
 );
-PRAGMA user_version = 10;
+PRAGMA user_version = 11;
 )sql";
 
 std::string utf8(const std::filesystem::path& path) {
@@ -297,6 +310,9 @@ std::map<std::string, Id> validate(const std::vector<SourceSnapshot>& sources,
             throw std::runtime_error("invalid source range in " + utf8(range.file));
         }
     };
+    const auto check_optional_source = [&check_source](const std::optional<SourceRange>& range) {
+        if (range) check_source(*range);
+    };
     std::set<std::pair<std::string, std::string>> module_variants;
     for (const auto& module : modules) {
         if (module.name.empty()) throw std::runtime_error("missing module name");
@@ -310,8 +326,14 @@ std::map<std::string, Id> validate(const std::vector<SourceSnapshot>& sources,
             check_source(instance.source);
         }
         for (const auto& block : module.blocks) check_source(block.source);
-        for (const auto& net : module.nets) add_name(net_names, net.name, module.name);
-        for (const auto& port : module.ports) add_name(port_names, port.name, module.name);
+        for (const auto& net : module.nets) {
+            add_name(net_names, net.name, module.name);
+            check_optional_source(net.source);
+        }
+        for (const auto& port : module.ports) {
+            add_name(port_names, port.name, module.name);
+            check_optional_source(port.source);
+        }
         for (const auto& endpoint : module.endpoints) {
             if (!net_names.count(endpoint.net) || !instance_names.count(endpoint.instance)) {
                 throw std::runtime_error("unresolved connection in module " + module.name);
@@ -329,8 +351,23 @@ std::map<std::string, Id> validate(const std::vector<SourceSnapshot>& sources,
     return files;
 }
 
-json range(const Statement& row) {
-    return {{"file", row.text(0)}, {"start_line", row.number(1)}, {"end_line", row.number(2)}};
+json range(const Statement& row, int column = 0) {
+    return {{"file", row.text(column)}, {"start_line", row.number(column + 1)},
+            {"end_line", row.number(column + 2)}};
+}
+
+json nullable_range(const Statement& row, int column) {
+    return row.nullable_text(column).is_null() ? json(nullptr) : range(row, column);
+}
+
+struct SourceColumns {
+    json file = nullptr, start_line = nullptr, end_line = nullptr;
+};
+
+SourceColumns source_columns(const std::optional<SourceRange>& source,
+                             const std::map<std::string, Id>& files) {
+    if (!source) return {};
+    return {json(files.at(utf8(source->file))), json(source->start_line), json(source->end_line)};
 }
 
 json parameter_json(const std::string& text) {
@@ -383,12 +420,12 @@ void Storage::publish(const std::vector<SourceSnapshot>& sources,
         if (!version_row.next()) throw std::runtime_error("SQLite schema version unavailable");
         version = version_row.number(0);
     }
-    // A new file has version 0 and gets the current schema; version 10 already
+    // A new file has version 0 and gets the current schema; version 11 already
     // has it. Anything else is an old or foreign database: refuse before the
     // first write so the transaction rolls back and the file is untouched.
-    if (version != 0 && version != 10) {
+    if (version != 0 && version != 11) {
         throw std::runtime_error("unsupported SQLite schema version: " + std::to_string(version) +
-                                 " (expected 10); delete the database and restart");
+                                 " (expected 11); delete the database and restart");
     }
     if (version == 0) sql(db, schema);
 
@@ -467,14 +504,14 @@ INSERT INTO instances(module_id,name,kind,target_module_name,target_module_id,ta
                       file_id,start_line,end_line)
 VALUES(?1,?2,?3,NULLIF(?4,''),NULLIF(?5,0),?6,?7,?8,?9)
 )sql");
-    // ?6 is the bit width, zero meaning unknown; NULLIF stores it as NULL.
+    // ?4 is the bit width, zero meaning unknown; NULLIF stores it as NULL.
     Statement insert_net(db, R"sql(
-INSERT INTO nets(module_id,name,data_type,bit_width)
-VALUES(?1,?2,?3,NULLIF(?4,0))
+INSERT INTO nets(module_id,name,data_type,bit_width,file_id,start_line,end_line)
+VALUES(?1,?2,?3,NULLIF(?4,0),?5,?6,?7)
 )sql");
     Statement insert_port(db, R"sql(
-INSERT INTO module_ports(module_id,name,direction,net_id)
-VALUES(?1,?2,?3,(SELECT id FROM nets WHERE module_id = ?1 AND name = ?2))
+INSERT INTO module_ports(module_id,name,direction,net_id,file_id,start_line,end_line)
+VALUES(?1,?2,?3,(SELECT id FROM nets WHERE module_id = ?1 AND name = ?2),?4,?5,?6)
 )sql");
     Statement insert_endpoint(db, "INSERT INTO net_endpoints(net_id,instance_id,port_name,role) VALUES(?1,?2,?3,?4)");
     Statement insert_domain(db, R"sql(
@@ -547,9 +584,15 @@ VALUES(?1,?2,?3,?4,?5,?6,NULLIF(?7,''))
                 source.end_line));
         }
         for (const auto& net : module.nets) {
-            nets.emplace(net.name, insert_net.insert(id, net.name, net.data_type, net.bit_width));
+            const auto source = source_columns(net.source, file_ids);
+            nets.emplace(net.name, insert_net.insert(id, net.name, net.data_type, net.bit_width,
+                                                     source.file, source.start_line, source.end_line));
         }
-        for (const auto& port : module.ports) insert_port.insert(id, port.name, port.direction);
+        for (const auto& port : module.ports) {
+            const auto source = source_columns(port.source, file_ids);
+            insert_port.insert(id, port.name, port.direction, source.file, source.start_line,
+                               source.end_line);
+        }
         for (const auto& endpoint : module.endpoints) {
             insert_endpoint.insert(nets.at(endpoint.net), instances.at(endpoint.instance), endpoint.port,
                                    endpoint.role);
@@ -608,12 +651,15 @@ DROP TABLE logic_block_saved; DROP TABLE logic_member_saved;
     transaction.commit();
 }
 
-json Storage::module_source(const std::string& name) const {
+json Storage::module_source(const std::string& name,
+                            const std::map<std::string, std::string>& parameters) const {
+    const auto id = variant(name, parameters);
+    if (!id) return nullptr;
     Statement query(db_.get(), R"sql(
 SELECT f.path,m.start_line,m.end_line FROM modules m JOIN source_files f ON f.id = m.file_id
-WHERE m.name = ?1 ORDER BY m.is_default DESC, m.id LIMIT 1
+WHERE m.id = ?1
 )sql");
-    query.bind(name);
+    query.bind(id);
     return query.next() ? range(query) : json(nullptr);
 }
 
@@ -872,6 +918,8 @@ WHERE path NOT IN (SELECT path FROM reload_files)
   AND NOT EXISTS (SELECT 1 FROM module_inputs i WHERE i.file_id = source_files.id)
   AND NOT EXISTS (SELECT 1 FROM instances i WHERE i.file_id = source_files.id)
   AND NOT EXISTS (SELECT 1 FROM functional_blocks b WHERE b.file_id = source_files.id)
+  AND NOT EXISTS (SELECT 1 FROM nets n WHERE n.file_id = source_files.id)
+  AND NOT EXISTS (SELECT 1 FROM module_ports p WHERE p.file_id = source_files.id)
   AND NOT EXISTS (SELECT 1 FROM module_declarations d WHERE d.file_id = source_files.id)
 )sql");
     sql(db, "DROP TABLE reload_files; DROP TABLE reload_declared; "
@@ -916,7 +964,8 @@ WHERE d.module_name = ?1 ORDER BY f.path LIMIT 1
 }
 
 std::filesystem::path Storage::published_source_file(const std::string& name) const {
-    // The default variant comes first, exactly as module_source picks its row.
+    // The default variant comes first; this is only a last-resort locator for
+    // a module declared in a header, never a source query.
     Statement query(db_.get(), R"sql(
 SELECT f.path FROM modules m JOIN source_files f ON f.id = m.file_id
 WHERE m.name = ?1 ORDER BY m.is_default DESC, m.id LIMIT 1
@@ -925,13 +974,55 @@ WHERE m.name = ?1 ORDER BY m.is_default DESC, m.id LIMIT 1
     return query.next() ? path_from_utf8(query.text(0)) : std::filesystem::path{};
 }
 
-json Storage::instance_source(const std::string& module, const std::string& instance) const {
+json Storage::instance_source(const std::string& module, const std::string& instance,
+                              const std::map<std::string, std::string>& parameters) const {
+    const auto id = variant(module, parameters);
+    if (!id) return nullptr;
     Statement query(db_.get(), R"sql(
 SELECT f.path,i.start_line,i.end_line FROM instances i
-JOIN modules m ON m.id = i.module_id JOIN source_files f ON f.id = i.file_id
-WHERE m.name = ?1 AND i.name = ?2 ORDER BY m.is_default DESC, i.id LIMIT 1
+JOIN source_files f ON f.id = i.file_id
+WHERE i.module_id = ?1 AND i.name = ?2
 )sql");
-    query.bind(module, instance);
+    query.bind(id, instance);
+    return query.next() ? range(query) : json(nullptr);
+}
+
+json Storage::port_source(const std::string& module, const std::string& port,
+                          const std::map<std::string, std::string>& parameters) const {
+    const auto id = variant(module, parameters);
+    if (!id) return nullptr;
+    Statement query(db_.get(), R"sql(
+SELECT f.path,p.start_line,p.end_line FROM module_ports p
+LEFT JOIN source_files f ON f.id = p.file_id
+WHERE p.module_id = ?1 AND p.name = ?2
+)sql");
+    query.bind(id, port);
+    return query.next() ? nullable_range(query, 0) : json(nullptr);
+}
+
+json Storage::net_source(const std::string& module, const std::string& net,
+                         const std::map<std::string, std::string>& parameters) const {
+    const auto id = variant(module, parameters);
+    if (!id) return nullptr;
+    Statement query(db_.get(), R"sql(
+SELECT f.path,n.start_line,n.end_line FROM nets n
+LEFT JOIN source_files f ON f.id = n.file_id
+WHERE n.module_id = ?1 AND n.name = ?2
+)sql");
+    query.bind(id, net);
+    return query.next() ? nullable_range(query, 0) : json(nullptr);
+}
+
+json Storage::block_source(const std::string& module, const std::string& block,
+                           const std::map<std::string, std::string>& parameters) const {
+    const auto id = variant(module, parameters);
+    if (!id) return nullptr;
+    Statement query(db_.get(), R"sql(
+SELECT f.path,b.start_line,b.end_line FROM functional_blocks b
+JOIN source_files f ON f.id = b.file_id
+WHERE b.module_id = ?1 AND b.name = ?2
+)sql");
+    query.bind(id, block);
     return query.next() ? range(query) : json(nullptr);
 }
 
@@ -955,14 +1046,16 @@ JOIN source_files f ON f.id = m.file_id WHERE m.id = ?1
     json ports = json::array(), instances = json::array(), nets = json::array();
     {
         Statement query(db, R"sql(
-SELECT p.name,p.direction,n.bit_width FROM module_ports p
+SELECT p.name,p.direction,n.bit_width,f.path,p.start_line,p.end_line FROM module_ports p
 LEFT JOIN nets n ON n.id = p.net_id
+LEFT JOIN source_files f ON f.id = p.file_id
 WHERE p.module_id = ?1 ORDER BY p.rowid
 )sql");
         query.bind(id);
         while (query.next()) {
             ports.push_back({{"name", query.text(0)}, {"direction", query.text(1)},
-                             {"bit_width", query.nullable_number(2)}});
+                             {"bit_width", query.nullable_number(2)},
+                             {"source", nullable_range(query, 3)}});
         }
     }
     {
@@ -980,7 +1073,8 @@ WHERE i.module_id = ?1 ORDER BY i.id
     }
     {
         Statement query(db, R"sql(
-SELECT n.id,n.name,n.data_type,n.bit_width FROM nets n
+SELECT n.id,n.name,n.data_type,n.bit_width,f.path,n.start_line,n.end_line FROM nets n
+LEFT JOIN source_files f ON f.id = n.file_id
 WHERE n.module_id = ?1 ORDER BY n.id
 )sql");
         Statement connections(db, R"sql(
@@ -997,7 +1091,8 @@ WHERE e.net_id = ?1 ORDER BY e.id
             }
             nets.push_back({{"name", query.text(1)}, {"data_type", query.text(2)},
                             {"endpoints", std::move(endpoints)},
-                            {"bit_width", query.nullable_number(3)}});
+                            {"bit_width", query.nullable_number(3)},
+                            {"source", nullable_range(query, 4)}});
         }
     }
     json blocks = json::array(), domains = json::array();

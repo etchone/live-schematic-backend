@@ -361,16 +361,39 @@ nlohmann::json ProjectService::module(const std::string& name,
     return storage_->module(name, parameters);
 }
 
-nlohmann::json ProjectService::module_source(const std::string& name) {
+nlohmann::json ProjectService::module_source(const std::string& name,
+                                             const std::map<std::string, std::string>& parameters) {
     std::lock_guard lock(mutex_);
-    ensure_published(name, {});
-    return storage_->module_source(name);
+    ensure_published(name, parameters);
+    return storage_->module_source(name, parameters);
 }
 
-nlohmann::json ProjectService::instance_source(const std::string& module, const std::string& instance) {
+nlohmann::json ProjectService::instance_source(const std::string& module, const std::string& instance,
+                                               const std::map<std::string, std::string>& parameters) {
     std::lock_guard lock(mutex_);
-    ensure_published(module, {});
-    return storage_->instance_source(module, instance);
+    ensure_published(module, parameters);
+    return storage_->instance_source(module, instance, parameters);
+}
+
+nlohmann::json ProjectService::port_source(const std::string& module, const std::string& port,
+                                           const std::map<std::string, std::string>& parameters) {
+    std::lock_guard lock(mutex_);
+    ensure_published(module, parameters);
+    return storage_->port_source(module, port, parameters);
+}
+
+nlohmann::json ProjectService::net_source(const std::string& module, const std::string& net,
+                                          const std::map<std::string, std::string>& parameters) {
+    std::lock_guard lock(mutex_);
+    ensure_published(module, parameters);
+    return storage_->net_source(module, net, parameters);
+}
+
+nlohmann::json ProjectService::block_source(const std::string& module, const std::string& block,
+                                            const std::map<std::string, std::string>& parameters) {
+    std::lock_guard lock(mutex_);
+    ensure_published(module, parameters);
+    return storage_->block_source(module, block, parameters);
 }
 
 nlohmann::json ProjectService::logic_blocks(const std::string& module,

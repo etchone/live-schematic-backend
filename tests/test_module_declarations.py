@@ -16,11 +16,11 @@ import tempfile
 from pathlib import Path
 
 from test_reparse import advance_mtime, restart
-from test_startup_query import (LISTENING, check_source, equal, expect_startup_failure, get,
-                                named, query, raw_body, require, service, snapshot)
+from test_startup_query import (LISTENING, SCHEMA_VERSION, check_source, equal,
+                                expect_startup_failure, get, named, query, raw_body, require,
+                                service, snapshot)
 
 
-SCHEMA_VERSION = 10
 # The contract suggests 32; the implementation admits 31 nested -f files and
 # rejects the 32nd. The boundary is asserted where it is observable.
 LEVEL_LIMIT = 31

@@ -112,7 +112,8 @@ def check_aligner(port, db, file, lanes=8, offset=0, document=None):
          "valid_out": ("output", lanes), "data_out": ("output", 8 * lanes)},
         {"output_valid_map": lanes * lanes, "valid_count": None, "valid_idx": None},
     )
-    equal(set(nets["output_valid_map"]), {"name", "data_type", "bit_width", "endpoints"},
+    equal(set(nets["output_valid_map"]),
+          {"name", "data_type", "bit_width", "endpoints", "source"},
           "Aligner output_valid_map has no per-object layout")
     equal(get(port, "/api/modules/Aligner")["layout"], document,
           "Aligner layout document")

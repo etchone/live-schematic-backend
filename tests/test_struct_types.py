@@ -169,11 +169,13 @@ def check_no_member_view(graph, context):
                        "domains", "logic_blocks", "layout"},
           f"{context}: the graph fields, without a struct member view")
     for row in graph["nets"]:
-        equal(set(row), {"name", "data_type", "bit_width", "endpoints"}, f"{context}: net fields")
+        equal(set(row), {"name", "data_type", "bit_width", "endpoints", "source"},
+              f"{context}: net fields")
         require("members" not in row and "fields" not in row,
                 f"{context}: net {row['name']} must not expand into members")
     for row in graph["ports"]:
-        equal(set(row), {"name", "direction", "bit_width"}, f"{context}: port fields")
+        equal(set(row), {"name", "direction", "bit_width", "source"},
+              f"{context}: port fields")
     for block in graph["blocks"]:
         equal(set(block), {"name", "kind", "source", "domain_id", "enables", "accesses"},
               f"{context}: block fields")
