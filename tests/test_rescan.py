@@ -330,12 +330,15 @@ def block_names(port, name):
 
 def add_block(port, db, name, members, label):
     """Create one logic block owning ``members`` on a published variant."""
-    status, block = request(port, "POST", module_url(name) + BLOCKS, {"name": "region"},
+    body = {"name": "region"}
+    if members:
+        body["members"] = members
+    status, block = request(port, "POST", module_url(name) + BLOCKS, body,
                             expected_status=201)
     equal(status, 201, f"{label}: block creation")
-    status, body = request(port, "PUT", f"{module_url(name)}{BLOCKS}/{block['id']}/members",
-                           {"members": members})
-    equal((status, body), (200, {"status": "ok"}), f"{label}: block members")
+    equal(set(block), {"id", "name"}, f"{label}: block creation response fields")
+    equal(block["name"], "region", f"{label}: created block name")
+    require(type(block["id"]) is int, f"{label}: block id must be an integer")
     equal(block_names(port, name), ["region"], f"{label}: the stored block")
     equal(query(db, """SELECT COUNT(*) FROM logic_block_members k
                        JOIN logic_blocks l ON l.id = k.logic_block_id
@@ -732,7 +735,8 @@ def check_moves(executable):
         db = cwd / "project.db"
         with service(executable, cwd, paths["manifest"], db) as port:
             publish(port, "keep_top", "gone_top", "pin")
-            add_block(port, db, "gone_top", [{"kind": "instance", "name": "u_leaf"}], "G")
+            block = add_block(port, db, "gone_top",
+                              [{"kind": "instance", "name": "u_leaf"}], "G")
             layout_ok(port, "gone_top", GONE_LAYOUT, "G")
             variants = query(db, "SELECT parameters, is_default FROM modules "
                                   "WHERE name = 'gone_top' ORDER BY parameters")
@@ -778,6 +782,15 @@ def check_moves(executable):
             graph = get(port, module_url("gone_top"))
             equal((db.parent / graph["source"]["file"]).resolve(), paths["swap"].resolve(),
                   "G: the reparse publishes the new source")
+            status, body = request(port, "GET", module_url("gone_top") + BLOCKS,
+                                   expected_status=200)
+            rows = body["logic_blocks"]
+            equal([row["name"] for row in rows], ["region"],
+                  "G: the reparse keeps the logic block")
+            equal(rows[0]["id"], block["id"],
+                  "G: the reparse keeps the logic-block id")
+            equal(sorted(member["name"] for member in rows[0]["members"]), ["u_leaf"],
+                  "G: the reparse rebinds the member by name")
             equal(query(db, "SELECT f.path FROM modules m JOIN source_files f ON f.id = m.file_id "
                             "WHERE m.name = 'gone_top'"), [(str(paths["swap"].resolve()),)],
                   "G: the module row names its new file")

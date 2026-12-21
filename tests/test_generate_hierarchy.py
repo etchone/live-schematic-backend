@@ -133,6 +133,9 @@ def check_schema(db):
     with closing(sqlite3.connect(db.as_uri() + "?mode=ro", uri=True)) as conn:
         tables = {row[0] for row in conn.execute(
             "SELECT name FROM sqlite_master WHERE type = 'table'")}
+        # sqlite_sequence is SQLite's internal AUTOINCREMENT bookkeeping table;
+        # it appears only when a table opts into AUTOINCREMENT.
+        tables.discard("sqlite_sequence")
         equal(tables, SCHEMA_TABLES, "schema tables are unchanged")
         for table, expected in SCHEMA_COLUMNS.items():
             columns = {row[1] for row in conn.execute(f"PRAGMA table_info({table})")}

@@ -46,10 +46,9 @@ endmodule
 """
 LISTENING = re.compile(r"^Listening on 127\.0\.0\.1:(\d+)\r?\n", re.MULTILINE)
 
-# Source ranges raise the schema to 11: `nets` and `module_ports` gain nullable
-# `file_id`, `start_line`, and `end_line` columns, and every module graph port
-# and net carries a `source` object or null.
-SCHEMA_VERSION = 11
+# Schema 12 makes logic-block membership single-owner: a member row may name one
+# logic block at most, and logic-block ids are never reused after deletion.
+SCHEMA_VERSION = 12
 GUARDED_TABLES = {"source_files", "modules", "instances", "nets", "module_ports",
                   "net_endpoints", "clock_domains", "functional_blocks", "block_accesses",
                   "logic_blocks", "logic_block_members", "module_layouts",
@@ -568,8 +567,8 @@ def test_version_guard(executable):
         manifest = cwd / "guard.f"
         manifest.write_text("guard.sv\n", encoding="utf-8")
         # Every schema but the current one is rejected, including the previous
-        # version 10 that this node supersedes.
-        for version in (7, 9, 10, 99):
+        # version 11 that this node supersedes.
+        for version in (7, 9, 10, 11, 99):
             check_version_guard(executable, cwd, manifest, version)
 
 

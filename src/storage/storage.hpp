@@ -133,7 +133,8 @@ public:
                                 const std::map<std::string, std::string>& parameters = {}) const;
 
     // Logic blocks and their attribution are defined by REST only; RTL analysis
-    // never produces them. Reparse rebinds them by module variant and name.
+    // never produces them. Reparse rebinds them by module variant and name while
+    // keeping their ids. A member belongs to at most one logic block.
     nlohmann::json logic_blocks(const std::string& module,
                                 const std::map<std::string, std::string>& parameters = {}) const;
     nlohmann::json create_logic_block(const std::string& module,
@@ -175,6 +176,7 @@ private:
     Id logic_block_id(Id module, const std::string& key) const;
     Id logic_block_by_name(Id module, const std::string& name) const;
     Id member_id(Id module, const std::string& kind, const std::string& name) const;
+    Id owner_of(const std::string& kind, Id member) const;
     Id parent_id(Id module, const nlohmann::json& value) const;
     // The member row naming this block is its only parent link.
     Id parent_of(Id block) const;

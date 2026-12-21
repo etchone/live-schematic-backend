@@ -311,6 +311,17 @@ def check_integrity(db, context):
     for table, columns in MODULE_KEYS:
         equal(query(db, f"SELECT {columns}, COUNT(*) FROM {table} GROUP BY {columns} "
                         f"HAVING COUNT(*) > 1"), [], f"{context}: duplicate {table} key")
+    equal(query(db, """SELECT kind, member_id FROM logic_block_members
+                       GROUP BY kind, member_id HAVING COUNT(*) > 1"""), [],
+          f"{context}: a member belongs to at most one logic block")
+    equal(query(db, """SELECT k.kind, k.member_id FROM logic_block_members k
+                       WHERE (k.kind = 'instance' AND NOT EXISTS
+                                  (SELECT 1 FROM instances i WHERE i.id = k.member_id))
+                          OR (k.kind = 'block' AND NOT EXISTS
+                                  (SELECT 1 FROM functional_blocks f WHERE f.id = k.member_id))
+                          OR (k.kind = 'logic_block' AND NOT EXISTS
+                                  (SELECT 1 FROM logic_blocks l WHERE l.id = k.member_id))"""), [],
+          f"{context}: logic-block members resolve to database rows")
     equal(query(db, "SELECT name, parameters, COUNT(*) FROM modules "
                     "GROUP BY name, parameters HAVING COUNT(*) > 1"), [],
           f"{context}: duplicate module variant row")
@@ -361,7 +372,11 @@ def test_idempotent(executable):
             # The REST writes come first, so the graphs captured below already
             # contain the block and the document the republish has to preserve.
             put_layout(port, "top_a", document)
-            status, body = request(port, "POST", f"{GRAPH}leaf{BLOCKS}", {"name": "dp"})
+            leaf_blocks = named(graph(port, "leaf")["blocks"], "leaf blocks")
+            leaf_assign = next(iter(leaf_blocks))
+            status, body = request(port, "POST", f"{GRAPH}leaf{BLOCKS}",
+                                   {"name": "dp",
+                                    "members": [{"kind": "block", "name": leaf_assign}]})
             equal(status, 201, f"POST leaf logic block status ({body!r})")
             blocks = logic_blocks(port, "leaf")
             equal([row["name"] for row in blocks], ["dp"], "the created logic block")
@@ -387,6 +402,22 @@ def test_idempotent(executable):
                 equal(graph(port, name), first_graphs[name], f"{name} graph after republishing")
                 check_no_residue(db, port, name, "second publish")
             equal(logic_blocks(port, "leaf"), blocks, "the logic block is unchanged")
+
+        # The second publish above may have taken the fast path.  Moving the
+        # mtime without changing the bytes forces the real replacement
+        # transaction; the logic block's row id and member must survive it.
+        leaf_path = cwd / "leaf.sv"
+        advance_mtime(leaf_path, leaf_path.read_text(encoding="utf-8"))
+        with session(executable, cwd, db, ALL_SOURCES, FIRST_TOPS) as port:
+            for name in ALL_MODULES:
+                equal(graph(port, name), first_graphs[name],
+                      f"{name} graph after a real same-input republish")
+                check_no_residue(db, port, name, "same-input republish")
+            equal(logic_blocks(port, "leaf"), blocks,
+                  "the logic-block id and member survive a real republish")
+        equal(layout_rows(db), layouts_before,
+              "the layout row is byte-identical after a real republish")
+        check_integrity(db, "same-input republish")
 
 
 def test_module_replacement(executable):
@@ -490,7 +521,7 @@ def test_module_replacement(executable):
 
 
 def test_logic_block_rebinding(executable):
-    """A logic block's members still resolve inside their own modules."""
+    """A logic block's id survives republishes; members rebind by name."""
     with tempfile.TemporaryDirectory(prefix="live-schematic-rebind-") as directory:
         cwd = Path(directory).resolve()
         write_sources(cwd, TOP_A + TOP_B)
@@ -501,8 +532,8 @@ def test_logic_block_rebinding(executable):
             # from the graph instead of assuming the source keyword.
             top_blocks = named(graph(port, "top_a")["blocks"], "top_a blocks")
             leaf_blocks = named(graph(port, "leaf")["blocks"], "leaf blocks")
-            top_assign = next(iter(named(graph(port, "top_a")["blocks"], "top_a blocks")))
-            leaf_assign = next(iter(named(graph(port, "leaf")["blocks"], "leaf blocks")))
+            top_assign = next(iter(top_blocks))
+            leaf_assign = next(iter(leaf_blocks))
             status, datapath = request(port, "POST", f"{GRAPH}top_a{BLOCKS}",
                                        {"name": "datapath"})
             equal(status, 201, f"create top_a.datapath ({datapath!r})")
@@ -511,27 +542,41 @@ def test_logic_block_rebinding(executable):
                                                 {"kind": "instance", "name": "u_ring"},
                                                 {"kind": "block", "name": top_assign}]})
             equal((status, body), (200, {"status": "ok"}), "set top_a.datapath members")
-            status, cell = request(port, "POST", f"{GRAPH}leaf{BLOCKS}", {"name": "cell"})
+            status, cell = request(port, "POST", f"{GRAPH}leaf{BLOCKS}",
+                                   {"name": "cell",
+                                    "members": [{"kind": "block", "name": leaf_assign}]})
             equal(status, 201, f"create leaf.cell ({cell!r})")
-            # The block below references leaf's own functional block.
-            status, body = request(port, "PUT", f"{GRAPH}leaf{BLOCKS}/{cell['id']}/members",
-                                   {"members": [{"kind": "block", "name": leaf_assign}]})
-            equal((status, body), (200, {"status": "ok"}), "set leaf.cell members")
+            status, second = request(port, "POST", f"{GRAPH}top_b{BLOCKS}",
+                                     {"name": "second",
+                                      "members": [{"kind": "instance", "name": "u_leaf"}]})
+            equal(status, 201, f"create top_b.second ({second!r})")
             expected = {name: {row["name"]: sorted((member["kind"], member["name"])
                                                    for member in row["members"])
                                for row in logic_blocks(port, name)}
-                        for name in ("top_a", "leaf")}
+                        for name in ("top_a", "leaf", "top_b")}
+            expected_ids = {name: {row["name"]: row["id"] for row in logic_blocks(port, name)}
+                            for name in ("top_a", "leaf", "top_b")}
         equal(expected, {"top_a": {"datapath": sorted([("block", top_assign),
                                                        ("instance", "u_leaf"),
                                                        ("instance", "u_ring")])},
-                         "leaf": {"cell": [("block", leaf_assign)]}},
+                         "leaf": {"cell": [("block", leaf_assign)]},
+                         "top_b": {"second": [("instance", "u_leaf")]}},
               "the members before any republish")
+        equal(expected_ids, {"top_a": {"datapath": datapath["id"]},
+                             "leaf": {"cell": cell["id"]},
+                             "top_b": {"second": second["id"]}},
+              "the logic-block ids created for the fixture")
 
         def members(port, *modules):
             """The logic blocks of ``modules`` keyed by name, through the API."""
             return {name: {row["name"]: sorted((member["kind"], member["name"])
                                                for member in row["members"])
                            for row in logic_blocks(port, name)}
+                    for name in modules}
+
+        def ids(port, *modules):
+            """The logic-block ids of ``modules`` keyed by block name."""
+            return {name: {row["name"]: row["id"] for row in logic_blocks(port, name)}
                     for name in modules}
 
         def stored(db):
@@ -544,36 +589,60 @@ def test_logic_block_rebinding(executable):
                 END
                 FROM logic_block_members m JOIN logic_blocks b ON b.id = m.logic_block_id"""))
 
+        def stored_ids(db, module):
+            """{block name: id} from the tables only, for one module name."""
+            return dict(query(db, """
+                SELECT l.name, l.id FROM logic_blocks l
+                JOIN modules m ON m.id = l.module_id WHERE m.name = ?""", (module,)))
+
         expected_stored = {("datapath", "instance", "u_leaf"),
                            ("datapath", "instance", "u_ring"),
                            ("datapath", "block", top_assign),
-                           ("cell", "block", leaf_assign)}
+                           ("cell", "block", leaf_assign),
+                           ("second", "instance", "u_leaf")}
         equal(stored(db), expected_stored, "the stored member rows")
 
-        # Republishing the same closure must neither duplicate nor lose members.
+        # Republishing the same closure must neither duplicate nor lose members,
+        # and must not recycle the logic-block ids.
         for label in ("first", "second"):
             publish(executable, cwd, db, ALL_SOURCES, FIRST_TOPS)
             check_integrity(db, f"{label} republish")
             equal(stored(db), expected_stored, f"{label} republish keeps the member rows")
+            for name in ("top_a", "leaf", "top_b"):
+                equal(stored_ids(db, name), expected_ids[name],
+                      f"{label} republish keeps {name}'s logic-block ids")
             with session(executable, cwd, db, ALL_SOURCES, FIRST_TOPS) as port:
-                equal(members(port, "top_a", "leaf"), expected,
+                equal(members(port, "top_a", "leaf", "top_b"), expected,
                       f"{label} republish keeps the members")
+                equal(ids(port, "top_a", "leaf", "top_b"), expected_ids,
+                      f"{label} republish keeps the logic-block ids")
 
-        # The second closure replaces leaf and top_b and never mentions top_a.
+        # The second closure replaces leaf and top_b and never mentions top_a;
+        # the replaced variants keep their logic-block ids and rebind members by
+        # name to the newly inserted analysis rows.
         write_sources(cwd, TOP_RENAMED + TOP_B_WIDE)
         publish(executable, cwd, db, SECOND_SOURCES, SECOND_TOPS)
         check_integrity(db, "closure change")
+        for name in ("top_a", "leaf", "top_b"):
+            equal(stored_ids(db, name), expected_ids[name],
+                  f"the closure change keeps {name}'s logic-block ids")
         equal(stored(db), expected_stored, "the member rows survive the closure change")
         with session(executable, cwd, db, SECOND_SOURCES, SECOND_TOPS) as port:
             # top_a is no longer on disk, so its block list cannot be served
-            # (422, as in test_module_replacement).  The members that matter are
-            # the stored rows checked above; leaf was republished, so its block
-            # must be rebound onto the new rows by name.
+            # (422, as in test_module_replacement).  leaf and top_b were
+            # republished, so their blocks must keep their ids and be rebound
+            # onto the new rows by name.
             expect_query_error(port, db, f"{GRAPH}top_a{BLOCKS}", 422,
                                "the renamed module's block list")
-            equal(members(port, "leaf"), {"leaf": {"cell": [("block", leaf_assign)]}},
-                  "leaf's block survives the replacement of leaf itself")
+            equal(members(port, "leaf", "top_b"),
+                  {"leaf": expected["leaf"], "top_b": expected["top_b"]},
+                  "leaf and top_b keep their members after the replacement")
+            equal(ids(port, "leaf", "top_b"),
+                  {"leaf": expected_ids["leaf"], "top_b": expected_ids["top_b"]},
+                  "leaf and top_b keep their logic-block ids after the replacement")
             equal(graph(port, "leaf")["instances"], [], "leaf still owns no instance")
+            equal(sorted(named(graph(port, "top_b")["instances"], "top_b instances")),
+                  ["u_leaf", "u_second"], "top_b has its new instance closure")
 
 
 def test_layouts_untouched(executable):
@@ -630,6 +699,11 @@ def test_publish_failure_rolls_back(executable):
         publish(executable, cwd, db, ALL_SOURCES, FIRST_TOPS)
         with session(executable, cwd, db, ALL_SOURCES, FIRST_TOPS) as port:
             put_layout(port, "top_a", {"keep": True})
+            status, block = request(port, "POST", f"{GRAPH}top_a{BLOCKS}",
+                                    {"name": "region",
+                                     "members": [{"kind": "instance", "name": "u_leaf"}]},
+                                    expected_status=201)
+            equal(block["name"], "region", "the rollback fixture logic block")
             served = {name: graph(port, name) for name in ALL_MODULES}
         check_integrity(db, "committed state")
         committed = snapshot_all(db)
