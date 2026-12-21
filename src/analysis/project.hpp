@@ -49,6 +49,13 @@ struct FunctionalBlock {
     std::string domain;
     std::vector<std::string> enables;
 };
+struct LogicBlockMember { std::string kind, name; };
+// An automatic logic block candidate. Members name an instance, a functional
+// block, or another candidate of the same module variant.
+struct LogicBlockCandidate {
+    std::string name;
+    std::vector<LogicBlockMember> members;
+};
 struct BlockAccess { std::string block, net, role; };
 // reset, reset_kind, and reset_edge are empty for a clock-only domain.
 // reset_kind is "async" when the reset is an edge in the event list and "sync"
@@ -66,6 +73,7 @@ struct Module {
     std::vector<Instance> instances;
     std::vector<Endpoint> endpoints;
     std::vector<FunctionalBlock> blocks;
+    std::vector<LogicBlockCandidate> logic_blocks;
     std::vector<ClockDomain> domains;
     std::vector<BlockAccess> accesses;
     // Every file this variant was computed from: its own source, the headers

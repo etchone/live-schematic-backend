@@ -143,15 +143,6 @@ Net net(const ValueSymbol& symbol, std::string name, const slang::SourceManager&
     return {std::move(name), std::move(text), bit_width(type), symbol_source(symbol, sources)};
 }
 
-// A symbol's path relative to the elaborated module body. Generate blocks and
-// arrays keep their index or Slang-synthesized name, e.g. g[0].u or arr[0].
-std::string local_name(const Symbol& symbol, const InstanceBodySymbol& body) {
-    const auto prefix = body.getHierarchicalPath() + '.';
-    auto path = symbol.getHierarchicalPath();
-    if (path.starts_with(prefix)) path.erase(0, prefix.size());
-    return path;
-}
-
 // Visits body members and generate scopes in declaration order. Submodules are
 // separate graphs and are never entered.
 template <class Visit>
@@ -278,23 +269,27 @@ Module build_module(const InstanceBodySymbol& body, const slang::SourceManager& 
                                    std::move(source)});
         }
     }
+    std::unordered_map<const Symbol*, std::string> instance_names;
     walk_scope(body, [&](const Symbol& symbol) {
         if (symbol.kind == SymbolKind::Instance) {
             const auto& child = symbol.as<InstanceSymbol>();
             if (!child.isModule()) return;
             auto name = local_name(child, body);
+            instance_names.emplace(&symbol, name);
             module.instances.push_back({name, std::string(child.getDefinition().name),
                                         instance_range(child, sources), parameter_map(child.body)});
             connect(child, name, names, module);
         } else if (symbol.kind == SymbolKind::UninstantiatedDef) {
             const auto& child = symbol.as<UninstantiatedDefSymbol>();
             if (!child.isChecker()) {
-                module.instances.push_back({local_name(child, body), std::string(child.definitionName),
+                auto name = local_name(child, body);
+                instance_names.emplace(&symbol, name);
+                module.instances.push_back({name, std::string(child.definitionName),
                                             instance_range(child, sources), {}});
             }
         }
     });
-    append_blocks(body, names, inputs, sources, module);
+    append_blocks(body, instance_names, names, inputs, sources, module);
     return module;
 }
 

@@ -68,6 +68,12 @@ TOP_REDUCED = TOP.replace(G_LOOP, "for (genvar i = 0; i < 1; i++) begin : g")
 require(TOP_REDUCED != TOP, "the reduced fixture must shrink the g loop bound")
 TOP_WITHOUT_NARROW = TOP.replace("    leaf #(.W(4)) u_narrow();\n", "")
 require(TOP_WITHOUT_NARROW != TOP, "the retirement fixture must remove the narrow instance")
+# The two iterations of the g loop each promote their single instance to the
+# loop scope, which becomes one automatic logic block on the first publish.
+TOP_LOOP_LINE = next(number for number, line in enumerate(TOP.splitlines(), 1)
+                     if "leaf #(.W(1)) u(" in line)
+AUTO_BLOCK = f"g @ top.sv:{TOP_LOOP_LINE}-{TOP_LOOP_LINE}"
+AUTO_BLOCK_MEMBERS = Counter({("instance", "g[0].u"): 1, ("instance", "g[1].u"): 1})
 
 MEMBER_NAMES = """
 SELECT b.name, m.kind, CASE m.kind
@@ -345,17 +351,22 @@ def delete_block(port, module, block_id, parameters=None):
 
 
 def check_initial(port, db):
-    equal(block_list(port, "top"), [], "initial top logic blocks")
+    rows = block_list(port, "top")
+    equal([row["name"] for row in rows], [AUTO_BLOCK], "initial top logic blocks")
+    equal(rows[0]["parent_id"], None, "initial automatic top block parent")
+    equal(member_counter(rows[0]), AUTO_BLOCK_MEMBERS,
+          "initial automatic top block owns the two generate instances")
     equal(block_list(port, "leaf"), [], "initial leaf logic blocks")
     graph = get(port, GRAPH + "top")
     require("logic_blocks" in graph, "module graph is missing the logic_blocks field")
-    equal(graph["logic_blocks"], [], "initial module graph logic_blocks")
+    equal(graph["logic_blocks"], rows, "initial module graph logic_blocks")
     expect_error(port, db, "GET", logic_url("absent"), None, 404,
                  "logic-block list of an unknown module")
     expect_error(port, db, "GET", logic_url("top", {"Z": "1"}), None, 400,
                  "list with an unknown parameter name")
     expect_error(port, db, "GET", logic_url("leaf", {"W": "16"}), None, 404,
                  "list with an uninstantiated variant")
+    return rows[0]
 
 
 def test_api(executable):
@@ -376,7 +387,14 @@ def test_api(executable):
             _, _, leaf_blocks = graph_names(port, "leaf")
             leaf_assign = sole_block(leaf_blocks, "assign", "leaf")
 
-            check_initial(port, db)
+            auto_block = check_initial(port, db)
+            # The automatic block is an ordinary logic block.  Delete it so the
+            # manual REST fixture below starts with the same unowned members
+            # it did before automatic grouping existed.
+            delete_block(port, "top", auto_block["id"])
+            equal(block_list(port, "top"), [], "deleting the automatic block removes it")
+            equal(stored_members(db, "top"), {},
+                  "deleting the automatic block releases its instance members")
 
             # Basic creation: top-level blocks, a nested block, and the same
             # block name in another module variant.
@@ -801,6 +819,11 @@ def test_patch_and_delete(executable):
             _, instances, blocks = graph_names(port, "top")
             assign = sole_block(blocks, "assign", "top")
             always = sole_block(blocks, "always_ff", "top")
+            auto_block = next(row for row in block_list(port, "top")
+                              if row["name"] == AUTO_BLOCK)
+            delete_block(port, "top", auto_block["id"])
+            equal(block_list(port, "top"), [],
+                  "the automatic block is deleted before the patch fixture")
             for name in ("g[0].u", "g[1].u", "u_wide", "u_narrow"):
                 require(name in instances, f"fixture instance {name!r} must be published")
 
@@ -1223,6 +1246,11 @@ def test_schema_and_ids(executable):
             warm(port, "top")
             _, _, blocks = graph_names(port, "top")
             assign = sole_block(blocks, "assign", "top")
+            auto_block = next(row for row in block_list(port, "top")
+                              if row["name"] == AUTO_BLOCK)
+            delete_block(port, "top", auto_block["id"])
+            equal(block_list(port, "top"), [],
+                  "the automatic block is deleted before the schema fixture")
             parent = create_block(port, "top", {
                 "name": "parent", "members": [{"kind": "instance", "name": "g[0].u"}]})
             child = create_block(port, "top", {
@@ -1488,6 +1516,11 @@ def test_restart(executable):
             warm(port, "top")
             _, instances, blocks = graph_names(port, "top")
             assign = sole_block(blocks, "assign", "top")
+            auto_block = next(row for row in block_list(port, "top")
+                              if row["name"] == AUTO_BLOCK)
+            delete_block(port, "top", auto_block["id"])
+            equal(block_list(port, "top"), [],
+                  "the automatic block is deleted before the restart fixture")
             for name in ("g[0].u", "g[1].u", "u_wide", "u_narrow"):
                 require(name in instances, f"fixture instance {name!r} must be published")
             setup = check_reparse_setup(port, assign, instances)

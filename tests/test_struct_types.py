@@ -24,6 +24,7 @@ from __future__ import annotations
 
 import argparse
 from collections import Counter
+import json
 import os
 from pathlib import Path
 import tempfile
@@ -508,8 +509,20 @@ def check_nested(executable):
             equal(query(db, "SELECT bit_width FROM nets n JOIN modules m ON m.id = n.module_id "
                             "WHERE m.name = 'nested' AND n.name = 'loose'"), [(None,)],
                   "E: an unknown width is stored as NULL, not as a number")
-            require(b"members" not in raw_body(port, module_url("nested"))[1],
+            status, raw = raw_body(port, module_url("nested"))
+            equal(status, 200, "E: the nested graph status")
+            decoded = json.loads(raw)
+            equal(decoded, graph, "E: the raw graph is the decoded graph")
+            # Logic-block records legitimately carry a "members" key (the
+            # adjacent assigns of this fixture form an automatic block), so the
+            # no-struct-member-view check excludes only that section.
+            outside_blocks = {key: value for key, value in decoded.items()
+                              if key != "logic_blocks"}
+            require(b"members" not in json.dumps(outside_blocks, separators=(",", ":")).encode(),
                     "E: no member list is published for any struct")
+            for row in decoded["logic_blocks"]:
+                equal(set(row), {"id", "name", "parent_id", "members"},
+                      "E: logic-block member lists are the only members key in the graph")
             # E: selecting nested members is a whole-object access as well.
             accesses = accesses_of(graph, "E: nested")
             equal(accesses[block_at(graph, 18, "E: nested")["name"]], ({"lane"}, {"frame"}),

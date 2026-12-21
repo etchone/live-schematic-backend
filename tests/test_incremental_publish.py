@@ -82,6 +82,9 @@ module leaf_lib(input logic d, output logic q);
     assign q = d;
 endmodule
 """
+# The two adjacent assigns of leaf become one automatic logic block when the
+# default leaf variant is first published.
+LEAF_AUTO_BLOCK = "leaf @ leaf.sv:3-4"
 TOP_A = """module top_a(input logic din, output logic dout);
     logic mid;
     leaf u_leaf(.d(din), .q(mid));
@@ -194,6 +197,17 @@ def logic_blocks(port, name):
     equal(status, 200, f"GET {path} status ({body!r})")
     equal(set(body), {"logic_blocks"}, f"{path} response shape")
     return body["logic_blocks"]
+
+
+def drop_auto_block(port, module, name, label):
+    """Delete the named automatic block, returning it for member assertions."""
+    rows = logic_blocks(port, module)
+    matched = [row for row in rows if row["name"] == name]
+    equal(len(matched), 1, f"{label}: automatic block {name!r} must exist, got {rows!r}")
+    status, body = request(port, "DELETE",
+                           f"{GRAPH}{quote(module, safe='')}{BLOCKS}/{matched[0]['id']}")
+    equal((status, body), (200, {"status": "ok"}), f"{label}: delete the automatic block")
+    return matched[0]
 
 
 def canonical(value):
@@ -374,6 +388,11 @@ def test_idempotent(executable):
             put_layout(port, "top_a", document)
             leaf_blocks = named(graph(port, "leaf")["blocks"], "leaf blocks")
             leaf_assign = next(iter(leaf_blocks))
+            auto_block = drop_auto_block(port, "leaf", LEAF_AUTO_BLOCK, "first publish")
+            equal(sorted((member["kind"], member["name"])
+                         for member in auto_block["members"]),
+                  sorted(("block", name) for name in leaf_blocks),
+                  "the automatic leaf block owns both assign blocks")
             status, body = request(port, "POST", f"{GRAPH}leaf{BLOCKS}",
                                    {"name": "dp",
                                     "members": [{"kind": "block", "name": leaf_assign}]})
@@ -534,6 +553,11 @@ def test_logic_block_rebinding(executable):
             leaf_blocks = named(graph(port, "leaf")["blocks"], "leaf blocks")
             top_assign = next(iter(top_blocks))
             leaf_assign = next(iter(leaf_blocks))
+            auto_block = drop_auto_block(port, "leaf", LEAF_AUTO_BLOCK, "rebind fixture")
+            equal(sorted((member["kind"], member["name"])
+                         for member in auto_block["members"]),
+                  sorted(("block", name) for name in leaf_blocks),
+                  "the automatic leaf block owns both assign blocks")
             status, datapath = request(port, "POST", f"{GRAPH}top_a{BLOCKS}",
                                        {"name": "datapath"})
             equal(status, 201, f"create top_a.datapath ({datapath!r})")

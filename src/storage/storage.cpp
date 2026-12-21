@@ -142,12 +142,13 @@ private:
 // lives in module_layouts, is opaque to the backend, and carries no foreign
 // key, so reparse neither reads nor rewrites it and a variant that disappears
 // from the analysis keeps its document until the variant comes back.
-// Logic blocks and their attribution are authored through REST only. The
-// module variant is the owning scope; members resolve by public object name.
-// Nesting lives only in logic_block_members: a block's parent is the single
-// kind='logic_block' row that names it, so there is no second copy to diverge.
-// UNIQUE(kind, member_id) makes every member belong to at most one logic block
-// and also serves the parent lookup, so no separate parent index is needed.
+// Logic blocks come from REST or from the automatic candidates created when a
+// variant is first published. The module variant is the owning scope; members
+// resolve by public object name. Nesting lives only in logic_block_members: a
+// block's parent is the single kind='logic_block' row that names it, so there is
+// no second copy to diverge. UNIQUE(kind, member_id) makes every member belong
+// to at most one logic block and also serves the parent lookup, so no separate
+// parent index is needed.
 constexpr auto schema = R"sql(
 CREATE TABLE source_files (
     id INTEGER PRIMARY KEY, path TEXT NOT NULL UNIQUE, mtime INTEGER NOT NULL,
@@ -499,11 +500,12 @@ ON CONFLICT(module_name,file_id) DO UPDATE SET from_library = excluded.from_libr
     }
     // Layouts are not part of the analysis: module_layouts has no foreign key
     // and is never read, rewritten, or pruned here. This is the point of the
-    // table. Logic blocks are authored through REST only, so the analysis never
-    // produces them. They are captured by module variant and public name BEFORE
+    // table. Logic blocks are captured by module variant and public name BEFORE
     // the rows their members point at are dropped, and rebound by name after the
     // new rows exist; old row ids are never reused. Capture is whole, not per
     // module, because a block of one module may name an object of another one.
+    // Automatic candidates are inserted below only for variants that did not
+    // exist before this publish, never for a replaced one.
     sql(db, R"sql(
 CREATE TEMP TABLE logic_block_saved AS
     SELECT b.id AS id, m.name AS module, m.parameters AS parameters, b.name AS name
@@ -563,6 +565,7 @@ VALUES(?1,?2,?3,?4,?5,?6,NULLIF(?7,''))
     // deletion, so an instance cascade can report modules.parameters NOT NULL
     // for a row that is already on its way out.
     std::map<std::pair<std::string, std::string>, Id> variant_ids;
+    std::set<std::pair<std::string, std::string>> first_publish;
     std::vector<Id> replaced;
     for (const auto& module : modules) {
         const auto key = std::pair(module.name, json(module.parameters).dump());
@@ -572,7 +575,7 @@ VALUES(?1,?2,?3,?4,?5,?6,NULLIF(?7,''))
         if (lookup.next()) {
             id = lookup.number(0);
             replaced.push_back(id);
-        }
+        } else first_publish.insert(key);
     }
     // Variants accumulate: a variant this publish does not produce is kept, as
     // the design requires. Only its is_default flag may have to give way, since
@@ -677,6 +680,57 @@ INSERT OR IGNORE INTO logic_block_members(logic_block_id,kind,member_id)
 SELECT owner,kind,member FROM resolved WHERE member IS NOT NULL;
 DROP TABLE logic_block_saved; DROP TABLE logic_member_saved;
 )sql");
+    // Automatic logic blocks exist only on a variant's first publish. All block
+    // rows are inserted before their member rows so a parent can name a child
+    // candidate inserted in the same transaction. An unresolved member or a
+    // duplicate name throws and rolls the whole publish back.
+    Statement insert_logic_block(db, "INSERT INTO logic_blocks(module_id,name) VALUES(?1,?2)");
+    Statement find_instance(db, "SELECT id FROM instances WHERE module_id = ?1 AND name = ?2");
+    Statement find_block(db, "SELECT id FROM functional_blocks WHERE module_id = ?1 AND name = ?2");
+    Statement insert_logic_member(db,
+        "INSERT INTO logic_block_members(logic_block_id,kind,member_id) VALUES(?1,?2,?3)");
+    std::map<std::pair<std::string, std::string>, std::map<std::string, Id>> automatic;
+    for (const auto& module : modules) {
+        const auto key = std::pair(module.name, json(module.parameters).dump());
+        if (!first_publish.contains(key)) continue;
+        const auto module_id = module_ids.at(key);
+        auto& ids = automatic[key];
+        for (const auto& candidate : module.logic_blocks) {
+            if (candidate.name.empty()) throw std::runtime_error("automatic logic block without a name");
+            if (ids.contains(candidate.name)) {
+                throw std::runtime_error("duplicate automatic logic block: " + candidate.name);
+            }
+            ids.emplace(candidate.name, insert_logic_block.insert(module_id, candidate.name));
+        }
+    }
+    for (const auto& module : modules) {
+        const auto key = std::pair(module.name, json(module.parameters).dump());
+        const auto found = automatic.find(key);
+        if (found == automatic.end()) continue;
+        const auto module_id = module_ids.at(key);
+        for (const auto& candidate : module.logic_blocks) {
+            const auto owner = found->second.at(candidate.name);
+            for (const auto& member : candidate.members) {
+                Id member_id = 0;
+                if (member.kind == "logic_block") {
+                    if (const auto child = found->second.find(member.name); child != found->second.end()) {
+                        member_id = child->second;
+                    }
+                } else if (member.kind == "instance" || member.kind == "block") {
+                    auto& lookup = member.kind == "instance" ? find_instance : find_block;
+                    lookup.bind(module_id, member.name);
+                    if (lookup.next()) member_id = lookup.number(0);
+                    lookup.reset();
+                } else {
+                    throw std::runtime_error("unknown automatic logic block member kind: " + member.kind);
+                }
+                if (!member_id) {
+                    throw std::runtime_error("unresolved automatic logic block member: " + member.name);
+                }
+                insert_logic_member.insert(owner, member.kind, member_id);
+            }
+        }
+    }
     transaction.commit();
 }
 

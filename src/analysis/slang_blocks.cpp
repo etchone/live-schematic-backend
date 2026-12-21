@@ -9,11 +9,15 @@
 #include <slang/ast/symbols/BlockSymbols.h>
 #include <slang/ast/symbols/ParameterSymbols.h>
 #include <slang/syntax/AllSyntax.h>
+#include <slang/text/SourceManager.h>
 
 #include <algorithm>
 #include <cstdint>
+#include <filesystem>
+#include <optional>
 #include <ranges>
 #include <string>
+#include <string_view>
 #include <unordered_map>
 #include <unordered_set>
 #include <vector>
@@ -423,30 +427,176 @@ std::uint64_t token_hash(const SyntaxNode& syntax) {
     return hash;
 }
 
-// Visits body members and generate scopes in declaration order.
-template <class Visit>
-void walk_generate(const Scope& scope, Visit&& visit) {
-    for (const auto& symbol : scope.members()) {
-        if (symbol.kind == SymbolKind::GenerateBlock) {
-            const auto& block = symbol.as<GenerateBlockSymbol>();
-            if (!block.isUninstantiated) walk_generate(block, visit);
-        } else if (symbol.kind == SymbolKind::GenerateBlockArray) {
-            walk_generate(symbol.as<GenerateBlockArraySymbol>(), visit);
-        } else {
-            visit(symbol);
-        }
+struct BlockMember {
+    std::string kind, name;
+    std::size_t child = 0;
+};
+
+struct AutoBlock {
+    std::string path, name;
+    std::vector<BlockMember> members;
+    std::vector<SourceRange> leaves;
+};
+
+struct Item {
+    BlockMember member;
+    std::string kind;
+    std::vector<SourceRange> leaves;
+    std::size_t start = 0, end = 0;
+    bool direct = false;
+};
+
+// Offsets of a syntax range in its physical file, after macro expansion.
+struct Span {
+    std::filesystem::path file;
+    std::size_t start = 0, end = 0;
+};
+
+Span source_span(slang::SourceRange range, const slang::SourceManager& sources) {
+    auto start = range.start();
+    auto end = range.end();
+    if (sources.isMacroLoc(start)) start = sources.getFullyExpandedLoc(start);
+    if (sources.isMacroLoc(end)) end = sources.getFullyExpandedLoc(end);
+    if (start.buffer() != end.buffer()) {
+        start = sources.getFullyExpandedLoc(start);
+        end = sources.getFullyExpandedLoc(end);
     }
+    if (!start || start == slang::SourceLocation::NoLocation) return {};
+    std::error_code error;
+    auto file = std::filesystem::weakly_canonical(sources.getFullPath(start.buffer()), error);
+    if (error) file = sources.getFullPath(start.buffer());
+    const bool same = end.buffer() == start.buffer();
+    return {std::move(file), start.offset(), same ? end.offset() : start.offset()};
 }
 
-}  // namespace
+bool only_space_comments(std::string_view text) {
+    for (std::size_t i = 0; i < text.size();) {
+        const char c = text[i];
+        if (c == ' ' || c == '\t' || c == '\r' || c == '\n' || c == '\f' || c == '\v') {
+            ++i;
+        } else if (c == '/' && i + 1 < text.size() && text[i + 1] == '/') {
+            while (i < text.size() && text[i] != '\n') ++i;
+        } else if (c == '/' && i + 1 < text.size() && text[i + 1] == '*') {
+            const auto close = text.find("*/", i + 2);
+            if (close == std::string_view::npos) return false;
+            i = close + 2;
+        } else {
+            return false;
+        }
+    }
+    return true;
+}
 
-void append_blocks(const InstanceBodySymbol& body, const Names& signals, const Symbols& inputs,
-                   const slang::SourceManager& sources, Module& module) {
-    std::unordered_map<std::string, unsigned> names;
-    std::unordered_set<std::string> domains;
-    walk_generate(body, [&](const Symbol& member) {
+bool always_kind(std::string_view kind) {
+    return kind == "always" || kind == "always_comb" || kind == "always_ff" || kind == "always_latch";
+}
+
+// Groups generate scopes bottom-up and adjacent top-level elements while
+// naming functional blocks exactly as before.
+class Grouper {
+public:
+    Grouper(const InstanceBodySymbol& body, const Names& instances, const Names& signals,
+            const Symbols& inputs, const slang::SourceManager& sources, Module& module)
+        : body_(body), instances_(instances), signals_(signals), inputs_(inputs), sources_(sources),
+          module_(module) {
+        for (const auto& instance : module_.instances) instance_ranges_.emplace(instance.name, instance.source);
+        for (const auto id : sources_.getAllBuffers()) {
+            std::error_code error;
+            auto path = std::filesystem::weakly_canonical(sources_.getFullPath(id), error);
+            if (error) path = sources_.getFullPath(id);
+            file_texts_.try_emplace(path.generic_string(), sources_.getSourceText(id));
+        }
+    }
+
+    void run() {
+        auto top = collect(body_, true);
+        for (std::size_t index = 0; index < top.size();) {
+            const auto& item = top[index];
+            const bool assign = item.direct && item.kind == "assign";
+            if (!assign && !(item.direct && always_kind(item.kind))) {
+                ++index;
+                continue;
+            }
+            std::size_t end = index + 1;
+            while (end < top.size() && top[end].direct && top[end].kind == item.kind &&
+                   (assign ? adjacent_assign(top[end - 1], top[end])
+                           : adjacent_always(top[end - 1], top[end]))) {
+                ++end;
+            }
+            if (end - index >= 2) make_block(top, index, end, module_.name);
+            index = end;
+        }
+        assign_names();
+    }
+
+private:
+    std::vector<Item> collect(const Scope& scope, bool direct) {
+        std::vector<Item> items;
+        for (const Symbol& symbol : scope.members()) {
+            if (symbol.kind == SymbolKind::GenerateBlock) {
+                const auto& block = symbol.as<GenerateBlockSymbol>();
+                if (block.isUninstantiated) continue;
+                auto inner = collect(block, false);
+                if (auto item = finish_scope(std::move(inner), local_name(block, body_))) {
+                    items.push_back(std::move(*item));
+                }
+            } else if (symbol.kind == SymbolKind::GenerateBlockArray) {
+                const auto& array = symbol.as<GenerateBlockArraySymbol>();
+                auto inner = collect(array, false);
+                if (auto item = finish_scope(std::move(inner), local_name(array, body_))) {
+                    items.push_back(std::move(*item));
+                }
+            } else if (symbol.kind == SymbolKind::InstanceArray) {
+                auto inner = collect(symbol.as<InstanceArraySymbol>(), direct);
+                for (auto& item : inner) items.push_back(std::move(item));
+            } else if (auto item = element(symbol, direct)) {
+                items.push_back(std::move(*item));
+            }
+        }
+        return items;
+    }
+
+    std::optional<Item> finish_scope(std::vector<Item> items, std::string path) {
+        if (items.empty()) return std::nullopt;
+        if (items.size() == 1) return std::move(items.front());
+        return make_block(items, 0, items.size(), std::move(path));
+    }
+
+    Item make_block(const std::vector<Item>& items, std::size_t begin, std::size_t end, std::string path) {
+        AutoBlock block;
+        block.path = std::move(path);
+        for (std::size_t index = begin; index < end; ++index) {
+            const auto& item = items[index];
+            block.members.push_back(item.member);
+            const auto& leaves =
+                item.member.kind == "logic_block" ? blocks_[item.member.child].leaves : item.leaves;
+            block.leaves.insert(block.leaves.end(), leaves.begin(), leaves.end());
+        }
+        blocks_.push_back(std::move(block));
+        Item result;
+        result.kind = "logic_block";
+        result.member = {"logic_block", {}, blocks_.size() - 1};
+        return result;
+    }
+
+    std::optional<Item> element(const Symbol& symbol, bool direct) {
+        if (auto item = functional(symbol)) {
+            item->direct = direct;
+            return item;
+        }
+        const auto found = instances_.find(&symbol);
+        if (found == instances_.end()) return std::nullopt;
+        Item item;
+        item.kind = "instance";
+        item.member = {"instance", found->second, 0};
+        item.leaves = {instance_ranges_.at(found->second)};
+        item.direct = direct;
+        return item;
+    }
+
+    std::optional<Item> functional(const Symbol& member) {
         const auto* syntax = member.getSyntax();
-        if (!syntax) return;
+        if (!syntax) return std::nullopt;
         auto* location = syntax;
         const auto* process = member.as_if<ProceduralBlockSymbol>();
         const auto* assignment = member.as_if<ContinuousAssignSymbol>();
@@ -461,26 +611,106 @@ void append_blocks(const InstanceBodySymbol& body, const Names& signals, const S
                 if (declaration.assignments.size() == 1) syntax = location;
             }
         }
-        if (kind.empty()) return;
+        if (kind.empty()) return std::nullopt;
 
         Process controls;
-        if (process) controls = process_for(process->getBody(), body, signals, inputs);
-        if (!controls.domain.id.empty() && domains.insert(controls.domain.id).second) {
-            module.domains.push_back(controls.domain);
+        if (process) controls = process_for(process->getBody(), body_, signals_, inputs_);
+        if (!controls.domain.id.empty() && domains_.insert(controls.domain.id).second) {
+            module_.domains.push_back(controls.domain);
         }
-
-        // Identical syntax in repeated generate iterations is told apart by
-        // appearance order, in the same way as module-level blocks.
         auto name = std::string(kind) + '@' + std::to_string(token_hash(*syntax));
-        if (const auto ordinal = ++names[name]; ordinal > 1) name += ':' + std::to_string(ordinal);
-        module.blocks.push_back({name, std::string(kind), source_range(location->sourceRange(), sources),
-                                 controls.domain.id, std::move(controls.enables)});
+        if (const auto ordinal = ++block_names_[name]; ordinal > 1) name += ':' + std::to_string(ordinal);
+        const auto syntax_range = location->sourceRange();
+        const auto range = source_range(syntax_range, sources_);
+        const auto span = source_span(syntax_range, sources_);
+        module_.blocks.push_back({name, std::string(kind), range, controls.domain.id, std::move(controls.enables)});
 
-        // This includes assertions inside an always block and actual arguments at call sites.
-        AccessVisitor accesses(signals, controls.guards, name, module.accesses);
+        AccessVisitor accesses(signals_, controls.guards, name, module_.accesses);
         if (process) process->getBody().visit(accesses);
         else assignment->getAssignment().visit(accesses);
-    });
+
+        Item item;
+        item.kind = std::string(kind);
+        item.member = {"block", name, 0};
+        item.leaves = {range};
+        item.start = span.start;
+        item.end = span.end;
+        return item;
+    }
+
+    bool adjacent_assign(const Item& previous, const Item& next) {
+        const auto& file = previous.leaves.front().file;
+        if (file != next.leaves.front().file) return false;
+        if (next.start < previous.end) return true;  // One statement, several assignments.
+        const auto found = file_texts_.find(file.generic_string());
+        if (found == file_texts_.end() || previous.end > found->second.size() ||
+            next.start > found->second.size()) {
+            return false;
+        }
+        return only_space_comments(found->second.substr(previous.end, next.start - previous.end));
+    }
+
+    static bool adjacent_always(const Item& previous, const Item& next) {
+        const auto& before = previous.leaves.front();
+        const auto& after = next.leaves.front();
+        return before.file == after.file && after.start_line >= before.start_line &&
+               after.start_line <= before.end_line + 1;
+    }
+
+    void assign_names() {
+        std::unordered_set<std::string> used;
+        for (auto& block : blocks_) {
+            const auto& first = block.leaves.front();
+            int start = first.start_line, end = first.end_line;
+            for (const auto& leaf : block.leaves) {
+                if (leaf.file != first.file) continue;
+                start = std::min(start, leaf.start_line);
+                end = std::max(end, leaf.end_line);
+            }
+            const auto base = block.path + " @ " + first.file.filename().generic_string() + ':' +
+                              std::to_string(start) + '-' + std::to_string(end);
+            auto name = base;
+            for (int ordinal = 2; !used.insert(name).second; ++ordinal) {
+                name = base + " #" + std::to_string(ordinal);
+            }
+            block.name = std::move(name);
+        }
+        for (const auto& block : blocks_) {
+            LogicBlockCandidate candidate;
+            candidate.name = block.name;
+            for (const auto& member : block.members) {
+                candidate.members.push_back(
+                    {member.kind, member.kind == "logic_block" ? blocks_[member.child].name : member.name});
+            }
+            module_.logic_blocks.push_back(std::move(candidate));
+        }
+    }
+
+    const InstanceBodySymbol& body_;
+    const Names& instances_;
+    const Names& signals_;
+    const Symbols& inputs_;
+    const slang::SourceManager& sources_;
+    Module& module_;
+    std::unordered_map<std::string, unsigned> block_names_;
+    std::unordered_set<std::string> domains_;
+    std::vector<AutoBlock> blocks_;
+    std::unordered_map<std::string, SourceRange> instance_ranges_;
+    std::unordered_map<std::string, std::string_view> file_texts_;
+};
+
+}  // namespace
+
+std::string local_name(const Symbol& symbol, const InstanceBodySymbol& body) {
+    const auto prefix = body.getHierarchicalPath() + '.';
+    auto path = symbol.getHierarchicalPath();
+    if (path.starts_with(prefix)) path.erase(0, prefix.size());
+    return path;
+}
+
+void append_blocks(const InstanceBodySymbol& body, const Names& instances, const Names& signals,
+                   const Symbols& inputs, const slang::SourceManager& sources, Module& module) {
+    Grouper(body, instances, signals, inputs, sources, module).run();
 }
 
 }  // namespace live_schematic

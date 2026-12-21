@@ -132,9 +132,10 @@ public:
     nlohmann::json block_source(const std::string& module, const std::string& block,
                                 const std::map<std::string, std::string>& parameters = {}) const;
 
-    // Logic blocks and their attribution are defined by REST only; RTL analysis
-    // never produces them. Reparse rebinds them by module variant and name while
-    // keeping their ids. A member belongs to at most one logic block.
+    // Logic blocks are authored through REST, and RTL analysis supplies automatic
+    // candidates created only when a variant is first published. Reparse rebinds
+    // them by module variant and name while keeping their ids. A member belongs
+    // to at most one logic block.
     nlohmann::json logic_blocks(const std::string& module,
                                 const std::map<std::string, std::string>& parameters = {}) const;
     nlohmann::json create_logic_block(const std::string& module,
