@@ -359,6 +359,8 @@ AnalysisResult analyze_project(const std::vector<SourceSnapshot>& sources,
                                const std::vector<std::string>& defines) {
     if (sources.empty()) throw AnalysisError("no RTL sources to analyze");
     slang::SourceManager manager;
+    // Search +incdir/-I before the including file's directory, as VCS does.
+    manager.setIncDirFirst(true);
     slang::Bag bag;
     slang::parsing::PreprocessorOptions preprocessor;
     preprocessor.additionalIncludePaths = include_dirs;

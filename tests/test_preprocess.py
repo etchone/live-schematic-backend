@@ -528,6 +528,7 @@ LIB_USER = "`define W 8\nmodule a(input logic [`W-1:0] x);\n    lib_m u(.z(x));\
 LIB_M = "module lib_m(input logic [`W-1:0] z); endmodule\n"
 UNIT_TYPEDEF_A = "typedef logic [7:0] t;\nmodule a; endmodule\n"
 UNIT_TYPEDEF_B = "module b(input t x); endmodule\n"
+INC_ORDER_MAIN = "`include \"cfg.svh\"\nmodule top(input logic [`W-1:0] din); endmodule\n"
 
 
 def write_unit(root, name, files):
@@ -619,6 +620,34 @@ def test_macro_units(executable):
             equal(width(port, "b", "x"), 9, "editing a.sv expires b's published width")
 
         restart(executable, carry, Path("carry.f"), carry_db, expired)
+
+
+def test_include_order(executable):
+    """`include resolves `+incdir+` before the including file's own directory,
+    with the local directory as the fallback when no incdir has the file.
+    """
+    with tempfile.TemporaryDirectory(prefix="live-schematic-include-order-") as directory:
+        root = Path(directory).resolve()
+        incdir = write_unit(root, "incdir-first", {"src/main.sv": INC_ORDER_MAIN,
+                                                   "src/cfg.svh": "`define W 4\n",
+                                                   "inc/cfg.svh": "`define W 9\n"})
+        write_lines(incdir / "order.f", ["+incdir+inc", "src/main.sv"])
+        db = incdir / "order.db"
+        with service(executable, incdir, Path("order.f"), db) as port:
+            equal(width(port, "top", "din"), 9, "the incdir copy of cfg.svh wins")
+            paths, _ = source_rows(db)
+            require((incdir / "inc" / "cfg.svh").resolve() in paths,
+                    f"the published cfg.svh snapshot must be the incdir copy: {sorted(paths)}")
+            require((incdir / "src" / "cfg.svh").resolve() not in paths,
+                    f"the local copy must not be published: {sorted(paths)}")
+
+        # Without the incdir copy, the including file's own directory still resolves.
+        fallback = write_unit(root, "local-fallback", {"src/main.sv": INC_ORDER_MAIN,
+                                                       "src/cfg.svh": "`define W 4\n"})
+        (fallback / "inc").mkdir()
+        write_lines(fallback / "order.f", ["+incdir+inc", "src/main.sv"])
+        with service(executable, fallback, Path("order.f"), fallback / "order.db") as port:
+            equal(width(port, "top", "din"), 4, "the local copy resolves when no incdir has the file")
 
 
 def named(items, context):
@@ -1162,6 +1191,7 @@ def main():
     executable = parser.parse_args().executable.resolve()
     test_preprocess(executable)
     test_macro_units(executable)
+    test_include_order(executable)
     test_reload(executable)
     test_reload_library_takeover(executable)
     test_source_conflicts(executable)
