@@ -528,23 +528,34 @@ def write_retirement_documents(port, db):
 
 
 def check_variant_survives_deletion(port, db, before):
-    """The core check: deleting the W=4 instance changes no document.
-
-    This node publishes incrementally, so a variant the analysis no longer
-    reaches is *not* pruned: leaf still produces both variants, and the W=4
-    document therefore stays readable and byte-identical.  What must change is
-    top's graph.
+    """Deleting the W=4 instance retires the variant, not its data: reads 404,
+    while its module row and stored document stay until a rescan; the reachable
+    variants keep their documents.
     """
     equal(sorted(named(get(port, url("top"))["instances"], "instances")), ["u_wide"],
           "only the W=8 instance remains after the deletion")
     equal(variants(db, "leaf"), [NARROW_JSON, DEFAULT_JSON],
-          "an incremental publish does not prune the W=4 leaf variant")
+          "the retired W=4 leaf variant keeps its module row")
     equal(stored_rows(db), before,
           "the documents after the deletion are exactly the earlier table")
-    equal(read_document(port, "leaf", NARROW_LEAF), NARROW_LEAF_DOCUMENT,
-          "the W=4 document is unchanged")
+    # The first retired read re-analyses and rewrites reached rows; later ones write nothing.
+    status, body = request(port, "GET", layout_url("leaf", NARROW_LEAF))
+    equal(status, 404, f"the retired W=4 document read status ({body!r})")
+    require(isinstance(body, dict) and isinstance(body.get("error"), str)
+            and "module variant not found" in body["error"],
+            f"the retired variant's 404 must say why, got {body!r}")
+    body = expect_not_found_read(port, db, "leaf", NARROW_LEAF,
+                                 "the retired W=4 document read again")
+    before_snapshot = snapshot(db)
+    status, data = request(port, "GET", url("leaf", NARROW_LEAF))
+    equal(status, 404, f"the retired W=4 graph read status ({data!r})")
+    require(isinstance(data, dict) and isinstance(data.get("error"), str)
+            and data["error"].strip(),
+            f"the retired W=4 graph read must carry a diagnostic, got {data!r}")
+    equal(snapshot(db), before_snapshot,
+          "the retired W=4 graph read writes nothing")
     equal(read_document(port, "leaf"), DEFAULT_LEAF_DOCUMENT,
-          "the default document is unchanged")
+          "the default variant re-elaborates on its direct read and keeps its document")
     equal(read_document(port, "top"), DOCUMENT, "the top document is unchanged")
     retired_rows(db)
 

@@ -85,6 +85,13 @@ def test_contract(executable: Path) -> None:
         no_final_lf.write_bytes(b"sources/second.sv")
         expect_ok(run(executable, ["-f", str(no_final_lf), str(db)], root, env), [str(second.resolve())], "no final LF")
 
+        # Whole-line // comments are never paths, however indented or unterminated.
+        commented = root / "commented.f"
+        commented.write_bytes(b"// Filelist for X\n\n   // --- RTL Defines ---\n"
+                              b"sources/first.sv\nsources/second.sv\n// tail comment")
+        expect_ok(run(executable, ["-f", str(commented), str(db)], root, env),
+                  [str(first.resolve()), str(second.resolve())], "comment lines")
+
         empty = root / "empty.f"
         empty.write_bytes(b"\xef\xbb\xbf\n\r\n \t\r\n")
         expect_error(run(executable, ["-f", str(empty), str(db)], root, env), empty, None, "empty list")
@@ -125,6 +132,15 @@ def test_contract(executable: Path) -> None:
         short.write_text("-bogus\n", encoding="utf-8")
         expect_error(run(executable, ["-f", str(short), str(db)], root, env), short, 1,
                      "unsupported short option")
+        # +undefine+ stays unsupported: the rejection names its line and creates no database.
+        undefine = root / "undefine.f"
+        undefine.write_text("sources/first.sv\n+undefine+VCS\n", encoding="utf-8")
+        undefine_result = run(executable, ["-f", str(undefine), str(db)], root, env)
+        expect_error(undefine_result, undefine, 2, "unsupported +undefine+")
+        if "unsupported file list option" not in undefine_result.stderr:
+            fail(f"+undefine+ must be rejected as an unsupported option: {undefine_result.stderr!r}")
+        if db.exists():
+            fail("+undefine+ created the database")
         # Options are part of this loader now: +define+ and a nested -f list are
         # accepted and the sources are still listed in order.
         options = root / "options.f"

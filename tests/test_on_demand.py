@@ -271,15 +271,20 @@ def test_first_request(executable):
                   "B: requesting top_a publishes exactly its closure")
             equal(published_variants(db, "leaf"), ['{"W":"4"}', '{"W":"8"}'],
                   "B: the closure publishes the leaf variants it reaches")
+            # Each variant records its own file, closure, children's inputs and
+            # the sources ahead of it; mid/needs precede top, leaf/mid precede needs.
             inputs = {(name, path) for name, _, path, _ in module_inputs(db)}
             equal(sorted(inputs), sorted(
                 [("top_a", paths["top"].resolve()),
                  ("top_a", paths["leaf"].resolve()),
+                 ("top_a", paths["mid"].resolve()),
                  ("top_a", paths["header"].resolve()),
                  ("top_a", paths["needs"].resolve()),
                  ("leaf", paths["leaf"].resolve()),
                  ("leaf", paths["header"].resolve()),
-                 ("needs", paths["needs"].resolve())]),
+                 ("needs", paths["needs"].resolve()),
+                 ("needs", paths["leaf"].resolve()),
+                 ("needs", paths["mid"].resolve())]),
                   "B: module_inputs records every file each variant was computed from")
             # The header is a dependency held as a source snapshot, not a
             # declared source: it has no declaration row.

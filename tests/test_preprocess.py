@@ -519,6 +519,108 @@ def test_preprocess(executable):
             equal(width(port, "defined_port", "q"), 2, "undefined macro selects the narrow branch")
 
 
+CARRY_A = "`define W 8\nmodule a; endmodule\n"
+CARRY_B = "module b(input logic [`W-1:0] x); endmodule\n"
+UNDEF_A = "`define W 8\n`undef W\nmodule a; endmodule\n"
+HEADER_USER = "`define W 8\n`include \"p.svh\"\nmodule a(input logic [`W-1:0] x);\n    p u(.y(x));\nendmodule\n"
+HEADER_P = "module p(input logic [`W-1:0] y); endmodule\n"
+LIB_USER = "`define W 8\nmodule a(input logic [`W-1:0] x);\n    lib_m u(.z(x));\nendmodule\n"
+LIB_M = "module lib_m(input logic [`W-1:0] z); endmodule\n"
+UNIT_TYPEDEF_A = "typedef logic [7:0] t;\nmodule a; endmodule\n"
+UNIT_TYPEDEF_B = "module b(input t x); endmodule\n"
+
+
+def write_unit(root, name, files):
+    """One case project: {relative path: text}, every file written with its own mtime."""
+    project = root / name
+    for relative, text in files.items():
+        path = project / relative
+        path.parent.mkdir(parents=True, exist_ok=True)
+        write_source(path, text)
+    return project
+
+
+def test_macro_units(executable):
+    """The listed sources are one compilation unit in file-list order: a `define
+    in file N reaches every later file (`undef too), `$unit` declarations and
+    the unit's final macros reach headers and `-v` files, and order decides.
+    """
+    with tempfile.TemporaryDirectory(prefix="live-schematic-macro-units-") as directory:
+        root = Path(directory).resolve()
+        carry = write_unit(root, "carry", {"src/a.sv": CARRY_A, "src/b.sv": CARRY_B})
+        undef_project = write_unit(root, "undef", {"src/a.sv": UNDEF_A, "src/b.sv": CARRY_B})
+        header_project = write_unit(root, "header", {"src/a.sv": HEADER_USER, "inc/p.svh": HEADER_P})
+        library_project = write_unit(root, "library", {"src/a.sv": LIB_USER, "lib/lib.sv": LIB_M})
+        typedef_project = write_unit(root, "typedef", {"src/a.sv": UNIT_TYPEDEF_A, "src/b.sv": UNIT_TYPEDEF_B})
+
+        # Carry-over: b.sv uses the macro a.sv defines, without including it.
+        write_lines(carry / "carry.f", ["src/a.sv", "src/b.sv"])
+        carry_db = carry / "carry.db"
+        b_mtime = (carry / "src" / "b.sv").stat().st_mtime_ns
+        with service(executable, carry, Path("carry.f"), carry_db) as port:
+            equal(width(port, "b", "x"), 8, "carry-over: b sees the `define a.sv makes before it")
+            equal(get(port, module_url("a"))["name"], "a", "carry-over: module a is published")
+
+        # Reversed order fails b, which is what keeps carry-over from passing vacuously.
+        write_lines(carry / "reversed.f", ["src/b.sv", "src/a.sv"])
+        with service(executable, carry, Path("reversed.f"), carry / "reversed.db") as port:
+            body = expect_error(port, carry / "reversed.db", module_url("b"), 422,
+                                "order matters: b listed before a.sv")
+            require("b.sv:1:" in body["error"],
+                    f"order matters: the diagnostic must name b.sv:1:, got {body['error']!r}")
+            require("unknown macro" in body["error"],
+                    f"order matters: the diagnostic must say unknown macro, got {body['error']!r}")
+
+        # A command-line define wins: slang silently ignores a's in-file `define.
+        write_lines(carry / "predefined.f", ["+define+W=4", "src/a.sv", "src/b.sv"])
+        with service(executable, carry, Path("predefined.f"), carry / "predefined.db") as port:
+            equal(width(port, "b", "x"), 4, "+define+W=4 wins over a.sv's in-file `define")
+        write_lines(carry / "predefine-only.f", ["+define+W=4", "src/b.sv"])
+        with service(executable, carry, Path("predefine-only.f"), carry / "predefine-only.db") as port:
+            equal(width(port, "b", "x"), 4, "baseline: +define+W=4 alone gives b width 4")
+
+        # An `undef carries the same way: the later file no longer sees the macro.
+        write_lines(undef_project / "undef.f", ["src/a.sv", "src/b.sv"])
+        with service(executable, undef_project, Path("undef.f"), undef_project / "undef.db") as port:
+            body = expect_error(port, undef_project / "undef.db", module_url("b"), 422,
+                                "`undef in a.sv removes W for the later b")
+            require("unknown macro" in body["error"],
+                    f"`undef: the diagnostic must say unknown macro, got {body['error']!r}")
+
+        # The header inherits the unit's macros and keeps its module as a source row.
+        write_lines(header_project / "header.f", ["+incdir+inc", "src/a.sv"])
+        header_db = header_project / "header.db"
+        with service(executable, header_project, Path("header.f"), header_db) as port:
+            # Warm the includer first: p is only locatable once a's closure published it.
+            equal(get(port, module_url("a"))["name"], "a", "the includer publishes its graph")
+            equal(width(port, "p", "y"), 8, "the header takes its includer's `define")
+            _, files = source_rows(header_db)
+            equal(files["p"], (header_project / "inc" / "p.svh").resolve(),
+                  "the header's module row points at p.svh")
+
+        # A `-v` file is appended after the ordinary sources and sees the final macros.
+        write_lines(library_project / "library.f", ["src/a.sv", "-vlib/lib.sv"])
+        with service(executable, library_project, Path("library.f"),
+                     library_project / "library.db") as port:
+            equal(width(port, "lib_m", "z"), 8, "the -v file sees the unit's final macros")
+
+        # A `$unit` typedef in a.sv is visible to the later b.sv.
+        write_lines(typedef_project / "typedef.f", ["src/a.sv", "src/b.sv"])
+        with service(executable, typedef_project, Path("typedef.f"),
+                     typedef_project / "typedef.db") as port:
+            equal(width(port, "b", "x"), 8, "b uses the $unit typedef a.sv declares")
+
+        # Editing a.sv alone expires b: the restart publishes the new width.
+        write_source(carry / "src" / "a.sv", CARRY_A.replace("`define W 8", "`define W 9"))
+
+        def expired(port):
+            equal((carry / "src" / "b.sv").stat().st_mtime_ns, b_mtime,
+                  "the restart left b.sv untouched, so a.sv is the only expiry cause")
+            equal(width(port, "b", "x"), 9, "editing a.sv expires b's published width")
+
+        restart(executable, carry, Path("carry.f"), carry_db, expired)
+
+
 def named(items, context):
     require(isinstance(items, list), f"{context} must be an array")
     result = {item["name"]: item for item in items}
@@ -743,6 +845,10 @@ def test_reload(executable):
                 ("nested manifest", ["-flists/env.f", "src/top.sv", "src/sized.sv",
                                      "src/gone.sv", "-vlib/lib.sv"],
                  ["-Iinc", "-DWIDE", "-DWIDTH=7", "src/leaf.sv"]),
+                ("comment lines", ["// comment", "+incdir+inc", "+define+WIDE",
+                                   "+define+WIDTH=7", "-flists/env.f", "  // another",
+                                   "src/top.sv", "src/sized.sv", "src/gone.sv",
+                                   "-vlib/lib.sv", "// end"], env_lines),
             ]
             for label, root_text, nested_text in equivalents:
                 write_lines(manifest, root_text)
@@ -1055,6 +1161,7 @@ def main():
     parser.add_argument("--executable", required=True, type=Path)
     executable = parser.parse_args().executable.resolve()
     test_preprocess(executable)
+    test_macro_units(executable)
     test_reload(executable)
     test_reload_library_takeover(executable)
     test_source_conflicts(executable)

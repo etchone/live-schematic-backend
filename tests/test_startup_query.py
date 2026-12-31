@@ -439,8 +439,9 @@ def check_graph_after_warm(port, db, top, leaf, offset=0, documents=None):
             f"{published_modules(db)!r}")
     inputs = {(name, path) for name, _, path, _ in module_inputs(db)}
     equal(inputs, {("top", top.resolve()), ("top", leaf.resolve()),
-                   ("leaf", leaf.resolve())},
-          "module_inputs records the top's own file and the child's file")
+                   ("leaf", leaf.resolve()), ("leaf", top.resolve())},
+          "module_inputs records each variant's own file and closure, and the "
+          "sources before each in the list")
 
 
 def test_startup_query(executable):

@@ -22,8 +22,9 @@ std::filesystem::path path_from_utf8(const std::string& value);
 // Reads a v list. A `-f <file>...` entry includes another v list, whose entries
 // are appended and whose `+incdir+`, `+define+`, `-f` and `-v` entries have the
 // same scope as the top level's. Each `-I` and `-D` line contributes exactly one
-// include directory or define, in order, to the same lists. Not to be confused
-// with the command-line `-f` that names the v list itself.
+// include directory or define, in order, to the same lists. Whole-line //
+// comments are ignored. Not to be confused with the command-line `-f` that
+// names the v list itself.
 Filelist load_project_filelist(const std::filesystem::path& filelist);
 
 }  // namespace live_schematic

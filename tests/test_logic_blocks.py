@@ -1414,11 +1414,14 @@ def test_variants(executable):
                 SELECT COUNT(*) FROM logic_blocks b JOIN modules m ON m.id = b.module_id
                 WHERE m.name = 'leaf' AND m.parameters = '{"W":"4"}'
             """), [(2,)], "the retired variant keeps its logic blocks")
-            narrow_rows = block_list(port, "leaf", {"W": "4"})
-            equal(sorted(row["name"] for row in narrow_rows), ["ctl", "dp"],
-                  "the W=4 variant still lists both of its blocks")
-            equal({row["name"]: row["id"] for row in narrow_rows},
-                  ids["narrow"], "the W=4 list reports the stable ids")
+            equal(query(db, "SELECT COUNT(*) FROM modules WHERE name = 'leaf' "
+                            "AND parameters = '{\"W\":\"4\"}'"), [(1,)],
+                  "the retired variant keeps its module row")
+            # top.sv precedes leaf.sv, so its edit retires W=4: every route 404s.
+            # The first read re-analyses (rewriting reached rows) and is asserted
+            # bare; the later ones write nothing.
+            equal(get(port, GRAPH + "leaf")["parameters"], {"W": "8"},
+                  "the restarted project still serves the default leaf")
             default_rows = block_list(port, "leaf")
             equal([(row["name"], row["id"]) for row in default_rows],
                   [("dp", ids["default"])], "the default variant block is unchanged")
@@ -1428,8 +1431,17 @@ def test_variants(executable):
                   "the default variant keeps its member after the restart")
             equal(get(port, GRAPH + "leaf")["logic_blocks"], default_rows,
                   "default graph logic_blocks after the restart")
-            equal(get(port, GRAPH + "leaf?W=4")["logic_blocks"], narrow_rows,
-                  "W=4 graph logic_blocks after the restart")
+            status, body = request(port, "GET", GRAPH + "leaf?W=4", expected_status=404)
+            require(isinstance(body.get("error"), str)
+                    and "module variant not found" in body["error"],
+                    f"the retired W=4 graph route must say why, got {body!r}")
+            for route, kind in ((GRAPH + "leaf?W=4", "graph"),
+                                (logic_url("leaf", {"W": "4"}), "logic-blocks"),
+                                (GRAPH + "leaf/layout?W=4", "layout")):
+                body = expect_error(port, db, "GET", route, None, 404,
+                                    f"the retired W=4 {kind} route")
+                require("module variant not found" in body["error"],
+                        f"the retired W=4 {kind} route must say why, got {body['error']!r}")
             equal(block_list(port, "leaf", {"W": "1"}), [],
                   "the W=1 variant keeps no blocks")
             # Only top's graph changed: it no longer instantiates the W=4 leaf.

@@ -112,6 +112,8 @@ void read_list(const fs::path& filelist, std::vector<fs::path>& active, Filelist
         if (first == std::string::npos) continue;
         const auto last = line.find_last_not_of(" \t\r");
         const auto entry = line.substr(first, last - first + 1);
+        // A whole line starting with // is a comment, never a path (as VCS reads it).
+        if (entry.compare(0, 2, "//") == 0) continue;
         if (entry.find('\0') != std::string::npos) fail(filelist, line_number, "NUL in file list entry");
 
         if (const auto value = option_value(entry, "+incdir+"); !value.empty()) {

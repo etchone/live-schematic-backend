@@ -693,8 +693,12 @@ def check_preserved_text(executable):
             equal(get(port, module_url("hdr_mod"))["name"], "hdr_mod",
                   "E: the header module answers before the edit")
             check_blocks(port, db, "hdr_mod", [], "E")
-            equal(cascade_count(db, "module_inputs", "hdr_mod"), 1,
-                  "E: the header module depends on its header alone")
+            # A module declared in an include file depends on every design source plus its header.
+            equal({(name, path) for name, _, path, _ in module_inputs(db)
+                   if name == "hdr_mod"},
+                  {("hdr_mod", paths[key].resolve()) for key in
+                   ("pkg", "gone", "swap", "keep", "pin", "hdr_mods.svh")},
+                  "E: the header module depends on every design source plus its header")
             committed = analysis_rows(db)
             document = layout_rows(db)
             # E: the header stops declaring its module while an ordinary file
@@ -998,11 +1002,14 @@ def check_missing_file(executable):
             refreshed = raw_body(port, module_url("keep_top"))
             recorded = {(name, path, mtime) for name, _, path, mtime in module_inputs(db)
                         if name == "keep_top"}
-            require(len(recorded) >= 3,
+            require(len(recorded) >= 7,
                     f"E/H: keep_top must depend on several files, got {recorded!r}")
+            # keep.sv's closure, the three sources ahead of it, and the all-sources header module.
             equal({path.name for _, path, _ in recorded},
-                  {"keep.sv", "keep.svh", "hdr_mods.svh"},
-                  "E/H: the dependency record covers the source and both headers")
+                  {"keep.sv", "keep.svh", "hdr_mods.svh",
+                   "pkg.sv", "gone.sv", "swap.sv", "pin.sv"},
+                  "E/H: the dependency record covers the source, its headers, the "
+                  "sources ahead of it and the header module's own")
             # The recorded mtime lives in the snapshot table, which is what the
             # fast-path check compares against the disk; being current there is
             # what makes the next request a pure library read.
@@ -1129,7 +1136,8 @@ def check_rollback(executable):
             layout_ok(port, "gone_top", GONE_LAYOUT, "J")
             # Two edits the rescan would apply: a module to prune and a file to
             # re-read.  Neither may survive a failure of the first statement.
-            lib_graph = raw_body(port, module_url("lib_only"))
+            # lib_only is warmed too: a `-v` module depends on every design source.
+            publish(port, "lib_only")
             advance_mtime(paths["gone"], GONE_AFTER)
             advance_mtime(paths["keep"], KEEP_TOP_SHIFTED + KEEP_LEAF)
             committed = snapshot(db)
@@ -1154,12 +1162,10 @@ def check_rollback(executable):
             expect_error(port, db, module_url("gone_top"), 422,
                          "J: the failed rescan left the committed index in place")
             equal(snapshot(db), injected, "J: the 422 probe writes nothing")
-            # J: the committed records are still what serves a request.  A graph
-            # whose files did not move answers from the library, and one whose
-            # file moved needs a publish, which the same trigger rejects: the
-            # service never half-applies the rescan and never fabricates a graph.
-            equal(raw_body(port, module_url("lib_only")), lib_graph,
-                  "J: an unchanged graph is served from the committed records")
+            # Both graphs' files moved (a `-v` module depends on every earlier source),
+            # so both need a publish, and the same trigger rejects both.
+            equal(raw_body(port, module_url("lib_only"))[1], b'{"error":"query failed"}',
+                  "J: the expired `-v` module's graph takes the publish failure")
             equal(raw_body(port, module_url("keep_top"))[1], b'{"error":"query failed"}',
                   "J: a graph that needs a publish takes the publish failure")
             equal(snapshot(db), injected, "J: neither request writes anything")

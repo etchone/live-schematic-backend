@@ -369,25 +369,21 @@ AnalysisResult analyze_project(const std::vector<SourceSnapshot>& sources,
     // units are exactly the snapshots whose mtimes the publish records.
     std::set<std::filesystem::path> design_files;
     std::vector<std::shared_ptr<SyntaxTree>> trees;
+    std::vector<slang::SourceBuffer> buffers;
     for (const auto& source : sources) {
         // Slang throws a generic runtime_error when the same path is assigned
-        // twice, which would surface as a 500. The path is reachable twice
-        // either from the file list itself or because an earlier source pulled
-        // it in as an include; name the conflict and its fix instead.
+        // twice, which would surface as a 500; name the conflict and its fix.
         if (design_files.contains(source.file)) {
             duplicate_source(source.file,
                              "the file is listed more than once in the file list; remove the repeated source entry");
         }
-        if (manager.isCached(source.file)) {
-            duplicate_source(source.file,
-                             "the file is included by another source and also listed as a file list source; "
-                             "remove it from the file list or remove the include");
-        }
         design_files.insert(source.file);
-        const auto buffer = manager.assignText(source.file.generic_string(), source.text);
-        trees.push_back(SyntaxTree::fromBuffer(buffer, manager, bag));
-        check_errors(trees.back()->diagnostics(), manager);
+        buffers.push_back(manager.assignText(source.file.generic_string(), source.text));
     }
+    // The list is one compilation unit in order: a `define in one file is
+    // visible to the files after it, but a `+define+`/`-D` predefine wins.
+    trees.push_back(SyntaxTree::fromBuffers(buffers, manager, bag));
+    check_errors(trees.back()->diagnostics(), manager);
 
     // Every include buffer the preprocessor opened is a real input of the graph.
     // It also joins the design as its own unit, because a module may be declared
@@ -401,9 +397,8 @@ AnalysisResult analyze_project(const std::vector<SourceSnapshot>& sources,
         const auto path = normalized(manager.getFullPath(id));
         const auto from = manager.getIncludedFrom(id);
         if (from) includes[normalized(manager.getFullPath(from.buffer()))].push_back(path);
-        // An explicitly listed file can also be opened by an include while
-        // another source is parsed. Slang then reuses its buffer instead of
-        // throwing, so report the same conflict as the order that throws.
+        // A listed file the unit also includes reuses its assigned buffer; the
+        // conflict is reported here for both listing orders.
         if (design_files.contains(path)) {
             duplicate_source(path, "the file is included by another source and also listed as a file list source; "
                                    "remove it from the file list or remove the include");
@@ -412,10 +407,11 @@ AnalysisResult analyze_project(const std::vector<SourceSnapshot>& sources,
         headers.push_back({path, std::string(text), current_mtime(path)});
         header_buffers.push_back({text, nullptr, id});
     }
-    // Parse the header buffers as their own units so their definitions join the
-    // design. Re-assigning their text would duplicate the preprocessor's buffer.
+    // Headers join as their own units with the unit's final macros, so a header
+    // may use a `define its includer made. Re-assigning text duplicates buffers.
+    const auto inherited = trees.front()->getDefinedMacros();
     for (const auto& buffer : header_buffers) {
-        trees.push_back(SyntaxTree::fromBuffer(buffer, manager, bag));
+        trees.push_back(SyntaxTree::fromBuffer(buffer, manager, bag, inherited));
         check_errors(trees.back()->diagnostics(), manager);
     }
 
@@ -462,9 +458,15 @@ AnalysisResult analyze_project(const std::vector<SourceSnapshot>& sources,
         }
         return entry->second;
     };
+    // Macros carry forward, so a variant also depends on every design source
+    // before its own; a module declared in a header, on all of them.
+    std::vector<std::filesystem::path> order;
+    for (const auto& source : sources) order.push_back(normalized(source.file));
     for (auto& module : modules) {
         const auto& files = closure(module.source.file);
         module.inputs.assign(files.begin(), files.end());
+        const auto own = std::find(order.begin(), order.end(), module.source.file);
+        module.inputs.insert(module.inputs.end(), order.begin(), own);
     }
 
     std::sort(headers.begin(), headers.end(),
