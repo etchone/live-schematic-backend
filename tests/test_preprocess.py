@@ -530,6 +530,14 @@ UNIT_TYPEDEF_A = "typedef logic [7:0] t;\nmodule a; endmodule\n"
 UNIT_TYPEDEF_B = "module b(input t x); endmodule\n"
 INC_ORDER_MAIN = "`include \"cfg.svh\"\nmodule top(input logic [`W-1:0] din); endmodule\n"
 UNDEF_PLAIN_A = "module a; endmodule\n"
+FRAGMENT = "localparam HALF = W / 2;\nlogic [HALF-1:0] half;\n"
+
+
+def fragment_module(name, width):
+    return (f"module {name} #(parameter W = {width})(input logic [W-1:0] x);\n"
+            "    `include \"frag.svh\"\n"
+            "    assign half = x[HALF-1:0];\n"
+            "endmodule\n")
 
 
 def write_unit(root, name, files):
@@ -680,6 +688,48 @@ def test_undefine(executable):
         write_lines(carry / "in-file.f", ["+undefine+W", "src/a.sv", "src/b.sv"])
         with service(executable, carry, Path("in-file.f"), carry / "in-file.db") as port:
             equal(width(port, "b", "x"), 8, "`+undefine+ before a.sv leaves its in-file `define")
+
+
+def test_header_fragments(executable):
+    """Include text stays in its includer's unit: an unguarded fragment that only
+    makes sense inside a module parses, and header-declared modules keep working.
+    """
+    with tempfile.TemporaryDirectory(prefix="live-schematic-fragments-") as directory:
+        root = Path(directory).resolve()
+        first = write_unit(root, "fragment", {"inc/frag.svh": FRAGMENT,
+                                              "src/top.sv": fragment_module("top", 8)})
+        write_lines(first / "fragments.f", ["+incdir+inc", "src/top.sv"])
+        db = first / "fragments.db"
+        with service(executable, first, Path("fragments.f"), db) as port:
+            graph = get(port, module_url("top"))
+            equal(named(graph["nets"], "top nets")["half"]["bit_width"], 4,
+                  "the fragment elaborates in module scope")
+            paths, _ = source_rows(db)
+            require((first / "inc" / "frag.svh").resolve() in paths,
+                    f"the fragment keeps its snapshot: {sorted(paths)}")
+            require(("top", (first / "inc" / "frag.svh").resolve()) in
+                    {(name, path) for name, _, path, _ in module_inputs(db)},
+                    "the fragment is recorded among top's inputs")
+
+        # The same unguarded text serves two modules with different parameters.
+        twice = write_unit(root, "twice", {"inc/frag.svh": FRAGMENT,
+                                           "src/a.sv": fragment_module("a", 8),
+                                           "src/b.sv": fragment_module("b", 12)})
+        write_lines(twice / "twice.f", ["+incdir+inc", "src/a.sv", "src/b.sv"])
+        with service(executable, twice, Path("twice.f"), twice / "twice.db") as port:
+            equal(width(port, "a", "x"), 8, "module a publishes")
+            equal(width(port, "b", "x"), 12, "module b publishes")
+            equal(named(get(port, module_url("a"))["nets"], "a nets")["half"]["bit_width"], 4,
+                  "a's half takes a's W")
+            equal(named(get(port, module_url("b"))["nets"], "b nets")["half"]["bit_width"], 6,
+                  "b's half takes b's W")
+
+        # A header that declares a module keeps publishing it without the re-parse.
+        header = write_unit(root, "header", {"src/a.sv": HEADER_USER, "inc/p.svh": HEADER_P})
+        write_lines(header / "header.f", ["+incdir+inc", "src/a.sv"])
+        with service(executable, header, Path("header.f"), header / "header.db") as port:
+            equal(get(port, module_url("a"))["name"], "a", "the includer publishes")
+            equal(width(port, "p", "y"), 8, "the header-declared module still answers")
 
 
 def named(items, context):
@@ -1237,6 +1287,7 @@ def main():
     test_preprocess(executable)
     test_macro_units(executable)
     test_undefine(executable)
+    test_header_fragments(executable)
     test_include_order(executable)
     test_reload(executable)
     test_reload_library_takeover(executable)

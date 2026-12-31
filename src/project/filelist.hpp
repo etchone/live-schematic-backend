@@ -26,8 +26,9 @@ std::filesystem::path path_from_utf8(const std::string& value);
 // entries have the same scope as the top level's. Each `-I` and `-D` line
 // contributes exactly one include directory or define, in order, to the same
 // lists. `+undefine+NAME[+NAME...]` drops a define; the last operation per name
-// wins and an unknown name is a no-op. Whole-line // comments are ignored. Not
-// to be confused with the command-line `-f` that names the v list itself.
+// wins and an unknown name is a no-op. Whole-line // comments and C/C++ source
+// entries (DPI) are ignored. Not to be confused with the command-line `-f` that
+// names the v list itself.
 Filelist load_project_filelist(const std::filesystem::path& filelist);
 
 }  // namespace live_schematic

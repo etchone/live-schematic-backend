@@ -389,12 +389,10 @@ AnalysisResult analyze_project(const std::vector<SourceSnapshot>& sources,
     trees.push_back(SyntaxTree::fromBuffers(buffers, manager, bag));
     check_errors(trees.back()->diagnostics(), manager);
 
-    // Every include buffer the preprocessor opened is a real input of the graph.
-    // It also joins the design as its own unit, because a module may be declared
-    // in a header. Its include edges are kept so each variant can name the whole
-    // closure it was computed from.
+    // Every include buffer the preprocessor opened is a real input of the
+    // graph: recorded with its mtime and include edges, and already part of
+    // the unit that included it.
     std::vector<SourceSnapshot> headers;
-    std::vector<slang::SourceBuffer> header_buffers;
     std::map<std::filesystem::path, std::vector<std::filesystem::path>> includes;
     for (const auto id : manager.getAllBuffers()) {
         if (manager.getBufferKind(id) != slang::SourceManager::BufferKind::IncludeFile) continue;
@@ -409,14 +407,6 @@ AnalysisResult analyze_project(const std::vector<SourceSnapshot>& sources,
         }
         const auto text = manager.getSourceText(id);
         headers.push_back({path, std::string(text), current_mtime(path)});
-        header_buffers.push_back({text, nullptr, id});
-    }
-    // Headers join as their own units with the unit's final macros, so a header
-    // may use a `define its includer made. Re-assigning text duplicates buffers.
-    const auto inherited = trees.front()->getDefinedMacros();
-    for (const auto& buffer : header_buffers) {
-        trees.push_back(SyntaxTree::fromBuffer(buffer, manager, bag, inherited));
-        check_errors(trees.back()->diagnostics(), manager);
     }
 
     // Only the requested module is a top, so the variants that get published are

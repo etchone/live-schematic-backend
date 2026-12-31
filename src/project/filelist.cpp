@@ -92,6 +92,14 @@ void read_list(const fs::path& filelist, std::vector<fs::path>& active, Filelist
         }
         return true;
     };
+    const auto is_c_source = [](const std::string& name) {
+        const auto dot = name.rfind('.');
+        if (dot == std::string::npos) return false;
+        for (const char* ext : {".c", ".cc", ".cpp", ".cxx", ".C", ".h", ".hpp", ".hh", ".hxx"}) {
+            if (name.compare(dot, std::string::npos, ext) == 0) return true;
+        }
+        return false;
+    };
     // Adds one macro definition. A later definition of the same macro replaces
     // the earlier one in place; `-D` and `+define+` share this one ordered list
     // and the same identifier rule, so both spellings are interchangeable.
@@ -192,6 +200,8 @@ void read_list(const fs::path& filelist, std::vector<fs::path>& active, Filelist
             }
         } else if (entry.front() == '+' || entry.front() == '-') {
             fail(filelist, line_number, "unsupported file list option: " + entry);
+        } else if (is_c_source(entry)) {
+            // VCS hands C/C++ sources to the C compiler as DPI, not RTL.
         } else {
             result.sources.push_back(open_file(entry, filelist, line_number, "source file"));
         }

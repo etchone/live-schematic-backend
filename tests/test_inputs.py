@@ -92,6 +92,15 @@ def test_contract(executable: Path) -> None:
         expect_ok(run(executable, ["-f", str(commented), str(db)], root, env),
                   [str(first.resolve()), str(second.resolve())], "comment lines")
 
+        # C/C++ files are DPI sources, not RTL: skipped, never listed.
+        write(source / "dpi.cc", b"int dpi_entry(void);\n")
+        write(source / "dpi2.C", b"int dpi_other(void);\n")
+        dpi = root / "filelists" / "dpi.f"
+        dpi.write_text("sources/first.sv\nsources/dpi.cc\nsources/dpi2.C\nsources/second.sv\n",
+                       encoding="utf-8")
+        expect_ok(run(executable, ["-f", str(dpi), str(db)], root, env),
+                  [str(first.resolve()), str(second.resolve())], "C/C++ entries skipped")
+
         empty = root / "empty.f"
         empty.write_bytes(b"\xef\xbb\xbf\n\r\n \t\r\n")
         expect_error(run(executable, ["-f", str(empty), str(db)], root, env), empty, None, "empty list")
