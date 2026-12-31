@@ -529,6 +529,7 @@ LIB_M = "module lib_m(input logic [`W-1:0] z); endmodule\n"
 UNIT_TYPEDEF_A = "typedef logic [7:0] t;\nmodule a; endmodule\n"
 UNIT_TYPEDEF_B = "module b(input t x); endmodule\n"
 INC_ORDER_MAIN = "`include \"cfg.svh\"\nmodule top(input logic [`W-1:0] din); endmodule\n"
+UNDEF_PLAIN_A = "module a; endmodule\n"
 
 
 def write_unit(root, name, files):
@@ -648,6 +649,37 @@ def test_include_order(executable):
         write_lines(fallback / "order.f", ["+incdir+inc", "src/main.sv"])
         with service(executable, fallback, Path("order.f"), fallback / "order.db") as port:
             equal(width(port, "top", "din"), 4, "the local copy resolves when no incdir has the file")
+
+
+def test_undefine(executable):
+    """`+undefine+` removes a macro from the configuration, in list order."""
+    with tempfile.TemporaryDirectory(prefix="live-schematic-undefine-") as directory:
+        root = Path(directory).resolve()
+        plain = write_unit(root, "plain", {"src/a.sv": UNDEF_PLAIN_A, "src/b.sv": CARRY_B})
+        carry = write_unit(root, "carry", {"src/a.sv": CARRY_A, "src/b.sv": CARRY_B})
+
+        # `+undefine+` removes the earlier predefine, so b no longer sees W.
+        write_lines(plain / "undefine.f", ["+define+W=4", "+undefine+W", "src/a.sv", "src/b.sv"])
+        with service(executable, plain, Path("undefine.f"), plain / "undefine.db") as port:
+            body = expect_error(port, plain / "undefine.db", module_url("b"), 422,
+                                "`+undefine+ removes the predefine for later files")
+            require("unknown macro" in body["error"],
+                    f"`+undefine+: the diagnostic must say unknown macro, got {body['error']!r}")
+
+        # The later `+define+` wins over the earlier `+undefine+`.
+        write_lines(plain / "redefine.f", ["+undefine+W", "+define+W=8", "src/a.sv", "src/b.sv"])
+        with service(executable, plain, Path("redefine.f"), plain / "redefine.db") as port:
+            equal(width(port, "b", "x"), 8, "a `+define+ after `+undefine+ leaves W at 8")
+
+        # Undefining names nobody defined is a harmless no-op.
+        write_lines(carry / "noop.f", ["+undefine+VCS+NOT_THERE", "src/a.sv", "src/b.sv"])
+        with service(executable, carry, Path("noop.f"), carry / "noop.db") as port:
+            equal(width(port, "b", "x"), 8, "an `+undefine+ of unknown names keeps a's `define")
+
+        # `+undefine+` precedes a.sv, whose in-file `define therefore stands.
+        write_lines(carry / "in-file.f", ["+undefine+W", "src/a.sv", "src/b.sv"])
+        with service(executable, carry, Path("in-file.f"), carry / "in-file.db") as port:
+            equal(width(port, "b", "x"), 8, "`+undefine+ before a.sv leaves its in-file `define")
 
 
 def named(items, context):
@@ -878,6 +910,10 @@ def test_reload(executable):
                                    "+define+WIDTH=7", "-flists/env.f", "  // another",
                                    "src/top.sv", "src/sized.sv", "src/gone.sv",
                                    "-vlib/lib.sv", "// end"], env_lines),
+                ("undefine round trip", ["+incdir+inc", "+define+WIDE", "+undefine+WIDE",
+                                         "+define+WIDE", "+define+WIDTH=7", "-flists/env.f",
+                                         "src/top.sv", "src/sized.sv", "src/gone.sv",
+                                         "-vlib/lib.sv"], env_lines),
             ]
             for label, root_text, nested_text in equivalents:
                 write_lines(manifest, root_text)
@@ -927,6 +963,15 @@ def test_reload(executable):
             reload(port, "removed WIDE", True)
             equal(stored_width(db, "top", "din"), 8, "top's stored graph is still the old one")
             equal(width(port, "top", "din"), 4, "top takes the narrow branch on demand")
+
+            # This catches a reload that forgets to swap the in-memory undefines list.
+            write_lines(nested, ["-Iinc", "-DWIDTH=9", "+undefine+WIDTH", "src/leaf.sv"])
+            reload(port, "undefined WIDTH", True)
+            equal(module_inputs(db), [], "the undefined macro clears module_inputs")
+            body = expect_error(port, db, module_url("sized"), 422,
+                                "the undefined macro fails the next analysis")
+            require("unknown macro" in body["error"] and "WIDTH" in body["error"],
+                    f"the diagnostic must name the undefined WIDTH, got {body['error']!r}")
 
             # A new source in the nested manifest is indexed but not analysed.
             write_lines(nested, ["-Iinc", "-DWIDTH=9", "src/leaf.sv", "src/extra.sv"])
@@ -1191,6 +1236,7 @@ def main():
     executable = parser.parse_args().executable.resolve()
     test_preprocess(executable)
     test_macro_units(executable)
+    test_undefine(executable)
     test_include_order(executable)
     test_reload(executable)
     test_reload_library_takeover(executable)

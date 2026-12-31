@@ -132,15 +132,25 @@ def test_contract(executable: Path) -> None:
         short.write_text("-bogus\n", encoding="utf-8")
         expect_error(run(executable, ["-f", str(short), str(db)], root, env), short, 1,
                      "unsupported short option")
-        # +undefine+ stays unsupported: the rejection names its line and creates no database.
+        # +undefine+ is accepted and defines nothing; malformed forms keep their line.
         undefine = root / "undefine.f"
         undefine.write_text("sources/first.sv\n+undefine+VCS\n", encoding="utf-8")
-        undefine_result = run(executable, ["-f", str(undefine), str(db)], root, env)
-        expect_error(undefine_result, undefine, 2, "unsupported +undefine+")
-        if "unsupported file list option" not in undefine_result.stderr:
-            fail(f"+undefine+ must be rejected as an unsupported option: {undefine_result.stderr!r}")
+        expect_ok(run(executable, ["-f", str(undefine), str(db)], root, env),
+                  [str(first.resolve())], "+undefine+ in the list")
+        bare = root / "bare-undefine.f"
+        bare.write_text("sources/first.sv\n+undefine+\n", encoding="utf-8")
+        bare_result = run(executable, ["-f", str(bare), str(db)], root, env)
+        expect_error(bare_result, bare, 2, "bare +undefine+")
+        if "unsupported file list option" not in bare_result.stderr:
+            fail(f"bare +undefine+ must be an unsupported option: {bare_result.stderr!r}")
+        invalid = root / "bad-undefine.f"
+        invalid.write_text("sources/first.sv\n+undefine+BAD-NAME\n", encoding="utf-8")
+        invalid_result = run(executable, ["-f", str(invalid), str(db)], root, env)
+        expect_error(invalid_result, invalid, 2, "invalid +undefine+ name")
+        if "invalid undefine" not in invalid_result.stderr:
+            fail(f"invalid +undefine+ name diagnostic: {invalid_result.stderr!r}")
         if db.exists():
-            fail("+undefine+ created the database")
+            fail("+undefine+ rejection created the database")
         # Options are part of this loader now: +define+ and a nested -f list are
         # accepted and the sources are still listed in order.
         options = root / "options.f"

@@ -15,7 +15,7 @@ namespace {
 // The analysis is a function of the include environment and the exact file
 // sets, not only of file contents: the same text yields another graph under
 // other macros, and both `+define+` (a later value wins) and `+incdir+` (the
-// first matching header wins) are order sensitive. The four lists are therefore
+// first matching header wins) are order sensitive. The five lists are therefore
 // serialized in their original order, never sorted; a separator keeps the
 // sections unambiguous. The whole text is compared byte for byte, not a digest:
 // a digest can collide, which would serve a graph computed under another macro
@@ -32,6 +32,11 @@ std::string analysis_configuration(const Filelist& filelist) {
     text.push_back('\n');
     for (const auto& define : filelist.defines) {
         text += define;
+        text.push_back('\0');
+    }
+    text.push_back('\n');
+    for (const auto& undefine : filelist.undefines) {
+        text += undefine;
         text.push_back('\0');
     }
     text.push_back('\n');
@@ -175,6 +180,7 @@ bool ProjectService::reload() {
     filelist_.sources.swap(candidate.sources);
     filelist_.include_dirs.swap(candidate.include_dirs);
     filelist_.defines.swap(candidate.defines);
+    filelist_.undefines.swap(candidate.undefines);
     filelist_.library_sources.swap(candidate.library_sources);
     sources_.swap(design);
     library_.swap(library);
@@ -241,7 +247,8 @@ void ProjectService::parse(const std::string& name) {
     AnalysisResult analysis;
     for (;;) {
         try {
-            analysis = analyze_project(design, name, filelist_.include_dirs, filelist_.defines);
+            analysis = analyze_project(design, name, filelist_.include_dirs, filelist_.defines,
+                                       filelist_.undefines);
         } catch (const AnalysisError& error) {
             // A top whose declaration was removed fails Slang only by name
             // ("'leaf' is not a valid top-level module"), so name the located

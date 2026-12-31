@@ -98,12 +98,27 @@ void read_list(const fs::path& filelist, std::vector<fs::path>& active, Filelist
     const auto add_define = [&](std::string item) {
         const auto name = item.substr(0, item.find('='));
         if (!is_identifier(name)) fail(filelist, line_number, "invalid define: " + item);
+        result.undefines.erase(std::remove(result.undefines.begin(), result.undefines.end(), name),
+                               result.undefines.end());
         const auto previous = std::find_if(result.defines.begin(), result.defines.end(),
                                            [&](const std::string& define) {
                                                return define.substr(0, define.find('=')) == name;
                                            });
         if (previous == result.defines.end()) result.defines.push_back(std::move(item));
         else *previous = std::move(item);
+    };
+    // Undefines one macro name, dropping every definition of it; an unknown
+    // name is a no-op and is recorded once.
+    const auto add_undefine = [&](const std::string& item) {
+        if (!is_identifier(item)) fail(filelist, line_number, "invalid undefine: " + item);
+        result.defines.erase(std::remove_if(result.defines.begin(), result.defines.end(),
+                                            [&](const std::string& define) {
+                                                return define.substr(0, define.find('=')) == item;
+                                            }),
+                             result.defines.end());
+        if (std::find(result.undefines.begin(), result.undefines.end(), item) == result.undefines.end()) {
+            result.undefines.push_back(item);
+        }
     };
     for (std::string line; std::getline(input, line);) {
         ++line_number;
@@ -132,6 +147,10 @@ void read_list(const fs::path& filelist, std::vector<fs::path>& active, Filelist
             // command-line behavior; the order is otherwise preserved.
             for (auto& item : split_plus(value, filelist, line_number, "define")) {
                 add_define(std::move(item));
+            }
+        } else if (const auto value = option_value(entry, "+undefine+"); !value.empty()) {
+            for (const auto& item : split_plus(value, filelist, line_number, "undefine")) {
+                add_undefine(item);
             }
         } else if (entry.rfind("-I", 0) == 0) {
             // `-I <dir>` and `-Idir` take exactly one directory; a plus sign or

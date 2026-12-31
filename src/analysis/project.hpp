@@ -112,6 +112,7 @@ struct SourceDeclaration {
 AnalysisResult analyze_project(const std::vector<SourceSnapshot>& sources,
                                std::string_view top,
                                const std::vector<std::filesystem::path>& include_dirs,
-                               const std::vector<std::string>& defines);
+                               const std::vector<std::string>& defines,
+                               const std::vector<std::string>& undefines);
 
 }  // namespace live_schematic

@@ -356,7 +356,8 @@ std::filesystem::file_time_type current_mtime(const std::filesystem::path& file)
 AnalysisResult analyze_project(const std::vector<SourceSnapshot>& sources,
                                std::string_view top,
                                const std::vector<std::filesystem::path>& include_dirs,
-                               const std::vector<std::string>& defines) {
+                               const std::vector<std::string>& defines,
+                               const std::vector<std::string>& undefines) {
     if (sources.empty()) throw AnalysisError("no RTL sources to analyze");
     slang::SourceManager manager;
     // Search +incdir/-I before the including file's directory, as VCS does.
@@ -365,6 +366,7 @@ AnalysisResult analyze_project(const std::vector<SourceSnapshot>& sources,
     slang::parsing::PreprocessorOptions preprocessor;
     preprocessor.additionalIncludePaths = include_dirs;
     preprocessor.predefines = defines;
+    preprocessor.undefines = undefines;
     bag.set(preprocessor);
 
     // Every admitted source is parsed from its in-memory text, so the design
